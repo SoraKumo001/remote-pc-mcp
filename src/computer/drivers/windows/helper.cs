@@ -1,0 +1,696 @@
+// Windows Computer Use JSON-lines helper (native Win32 API via .NET Framework)
+// Build: csc.exe /nologo /optimize+ /target:exe /out:win-helper.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll helper.cs
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+internal static class Win32Helper
+{
+    public const int INPUT_MOUSE = 0;
+    public const int INPUT_KEYBOARD = 1;
+
+    public const uint MOUSEEVENTF_MOVE = 0x0001;
+    public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    public const uint MOUSEEVENTF_WHEEL = 0x0800;
+    public const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    public const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+    public const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
+    public const uint KEYEVENTF_UNICODE = 0x0004;
+
+    public const int SM_XVIRTUALSCREEN = 76;
+    public const int SM_YVIRTUALSCREEN = 77;
+    public const int SM_CXVIRTUALSCREEN = 78;
+    public const int SM_CYVIRTUALSCREEN = 79;
+
+    public const uint DESKTOP_READOBJECTS = 0x0001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT
+    {
+        public int type;
+        public InputUnion u;
+    }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    public static void EnableDpiAwareness()
+    {
+        try
+        {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        }
+        catch { }
+        try { SetProcessDPIAware(); } catch { }
+    }
+
+    public static string CheckInputDesktop()
+    {
+        IntPtr hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (hDesk == IntPtr.Zero) return "unavailable";
+        try
+        {
+            var sb = new StringBuilder(256);
+            uint needed = 0;
+            if (GetUserObjectInformation(hDesk, 2, sb, (uint)(sb.Capacity * 2), out needed))
+            {
+                return sb.ToString();
+            }
+            return "unknown";
+        }
+        finally
+        {
+            CloseDesktop(hDesk);
+        }
+    }
+
+    public static void AssertDesktopAccessible()
+    {
+        string desk = CheckInputDesktop();
+        if (desk == "unavailable")
+            throw new InvalidOperationException("Windows input desktop is unavailable (session may be non-interactive / Session 0).");
+        if (desk != "Default" && desk != "unknown")
+            throw new InvalidOperationException("Windows desktop '" + desk + "' is active (screen may be locked or showing UAC/Secure Desktop).");
+    }
+
+    public static double GetMonitorScale(int centerX, int centerY)
+    {
+        try
+        {
+            var pt = new POINT { X = centerX, Y = centerY };
+            IntPtr hMon = MonitorFromPoint(pt, 2);
+            uint dpiX, dpiY;
+            if (GetDpiForMonitor(hMon, 0, out dpiX, out dpiY) == 0 && dpiX > 0)
+            {
+                return Math.Round(dpiX / 96.0, 2);
+            }
+        }
+        catch { }
+        return 1.0;
+    }
+
+    private static void NormalizeVirtualCoords(int x, int y, out int nx, out int ny)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
+        nx = (int)Math.Round(((x - vx) * 65535.0) / vw);
+        ny = (int)Math.Round(((y - vy) * 65535.0) / vh);
+    }
+
+    private static void SendMouse(int x, int y, uint flags, uint mouseData)
+    {
+        int nx = 0, ny = 0;
+        if ((flags & MOUSEEVENTF_ABSOLUTE) != 0) NormalizeVirtualCoords(x, y, out nx, out ny);
+        var inputs = new INPUT[1];
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].u.mi = new MOUSEINPUT { dx = nx, dy = ny, mouseData = mouseData, dwFlags = flags };
+        if (SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT))) == 0)
+            throw new InvalidOperationException("SendInput (mouse) failed. Desktop may be locked or window elevated (UIPI).");
+    }
+
+    public static void MoveMouse(int x, int y)
+    {
+        SendMouse(x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
+    }
+
+    public static void MouseButtonAction(int x, int y, string button, bool down)
+    {
+        uint flag;
+        if (button == "right") flag = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+        else if (button == "middle") flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+        else flag = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        MoveMouse(x, y);
+        SendMouse(x, y, flag, 0);
+    }
+
+    public static void ClickMouse(int x, int y, string button, int clicks)
+    {
+        MoveMouse(x, y);
+        for (int i = 0; i < clicks; i++)
+        {
+            MouseButtonAction(x, y, button, true);
+            Thread.Sleep(25);
+            MouseButtonAction(x, y, button, false);
+            if (i < clicks - 1) Thread.Sleep(55);
+        }
+    }
+
+    public static void DragMouse(int fromX, int fromY, int toX, int toY, string button, int steps)
+    {
+        if (steps < 1) steps = 12;
+        MoveMouse(fromX, fromY);
+        Thread.Sleep(20);
+        MouseButtonAction(fromX, fromY, button, true);
+        try
+        {
+            for (int i = 1; i <= steps; i++)
+            {
+                int cx = fromX + (int)Math.Round((toX - fromX) * (i / (double)steps));
+                int cy = fromY + (int)Math.Round((toY - fromY) * (i / (double)steps));
+                MoveMouse(cx, cy);
+                Thread.Sleep(10);
+            }
+        }
+        finally
+        {
+            MouseButtonAction(toX, toY, button, false);
+        }
+    }
+
+    public static void ScrollMouse(int deltaX, int deltaY)
+    {
+        if (deltaY != 0) SendMouse(0, 0, MOUSEEVENTF_WHEEL, unchecked((uint)deltaY));
+        if (deltaX != 0) SendMouse(0, 0, MOUSEEVENTF_HWHEEL, unchecked((uint)deltaX));
+    }
+
+    public static void SendVk(ushort vk, bool extended, bool keyUp)
+    {
+        uint flags = 0;
+        if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
+        if (keyUp) flags |= KEYEVENTF_KEYUP;
+        var inputs = new INPUT[1];
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].u.ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = flags };
+        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void TypeUnicode(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        foreach (char ch in text)
+        {
+            if (ch == '\r') continue;
+            if (ch == '\n') { SendVk(0x0D, false, false); SendVk(0x0D, false, true); continue; }
+            if (ch == '\t') { SendVk(0x09, false, false); SendVk(0x09, false, true); continue; }
+            var inputs = new INPUT[2];
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].u.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE };
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].u.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP };
+            if (SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT))) == 0)
+                throw new InvalidOperationException("SendInput (unicode keyboard) failed. Desktop may be locked or elevated (UIPI).");
+        }
+    }
+
+    public static void PressHotkey(ushort[] vks, bool[] extendedFlags)
+    {
+        var pressed = new List<int>();
+        try
+        {
+            for (int i = 0; i < vks.Length; i++)
+            {
+                SendVk(vks[i], extendedFlags[i], false);
+                pressed.Add(i);
+                Thread.Sleep(15);
+            }
+            Thread.Sleep(30);
+        }
+        finally
+        {
+            for (int j = pressed.Count - 1; j >= 0; j--)
+            {
+                int idx = pressed[j];
+                SendVk(vks[idx], extendedFlags[idx], true);
+            }
+        }
+    }
+
+    public static List<Dictionary<string, object>> ListWindows()
+    {
+        var list = new List<Dictionary<string, object>>();
+        IntPtr fg = GetForegroundWindow();
+        EnumWindows((hWnd, lParam) =>
+        {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len == 0) return true;
+            var titleSb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, titleSb, titleSb.Capacity);
+            string title = titleSb.ToString().Trim();
+            if (string.IsNullOrEmpty(title)) return true;
+
+            var clsSb = new StringBuilder(256);
+            GetClassName(hWnd, clsSb, clsSb.Capacity);
+
+            RECT r;
+            if (!GetWindowRect(hWnd, out r)) return true;
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w <= 0 || h <= 0) return true;
+
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            list.Add(new Dictionary<string, object>
+            {
+                { "hwnd", "0x" + hWnd.ToInt64().ToString("X") },
+                { "title", title },
+                { "className", clsSb.ToString() },
+                { "processId", pid },
+                { "bounds", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "width", w }, { "height", h } } },
+                { "minimized", IsIconic(hWnd) },
+                { "active", hWnd == fg }
+            });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    public static void FocusWindow(long hwndVal)
+    {
+        var hWnd = new IntPtr(hwndVal);
+        if (IsIconic(hWnd))
+        {
+            ShowWindow(hWnd, 9);
+            Thread.Sleep(50);
+        }
+        SetForegroundWindow(hWnd);
+    }
+}
+
+internal static class Program
+{
+    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+
+    private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+    {
+        if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+        return Convert.ToInt32(d[key]);
+    }
+
+    private static string GetStr(Dictionary<string, object> d, string key, string fallback)
+    {
+        if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+        return Convert.ToString(d[key]);
+    }
+
+    private static bool TryGetVk(string name, out ushort vk, out bool ext)
+    {
+        ext = false;
+        string k = (name ?? "").Trim().ToLowerInvariant();
+        switch (k)
+        {
+            case "ctrl": case "control": vk = 0x11; return true;
+            case "alt": case "option": vk = 0x12; return true;
+            case "shift": vk = 0x10; return true;
+            case "win": case "meta": case "super": case "cmd": vk = 0x5B; ext = true; return true;
+            case "enter": case "return": vk = 0x0D; return true;
+            case "tab": vk = 0x09; return true;
+            case "space": vk = 0x20; return true;
+            case "backspace": vk = 0x08; return true;
+            case "esc": case "escape": vk = 0x1B; return true;
+            case "delete": case "del": vk = 0x2E; ext = true; return true;
+            case "insert": vk = 0x2D; ext = true; return true;
+            case "home": vk = 0x24; ext = true; return true;
+            case "end": vk = 0x23; ext = true; return true;
+            case "pageup": vk = 0x21; ext = true; return true;
+            case "pagedown": vk = 0x22; ext = true; return true;
+            case "up": vk = 0x26; ext = true; return true;
+            case "down": vk = 0x28; ext = true; return true;
+            case "left": vk = 0x25; ext = true; return true;
+            case "right": vk = 0x27; ext = true; return true;
+            case "pause": vk = 0x13; return true;
+            case "printscreen": vk = 0x2C; ext = true; return true;
+            case "capslock": vk = 0x14; return true;
+            case "apps": vk = 0x5D; ext = true; return true;
+            case "minus": vk = 0xBD; return true;
+            case "equal": vk = 0xBB; return true;
+            case "comma": vk = 0xBC; return true;
+            case "period": vk = 0xBE; return true;
+            case "slash": vk = 0xBF; return true;
+            case "semicolon": vk = 0xBA; return true;
+            case "quote": vk = 0xDE; return true;
+            case "bracketleft": vk = 0xDB; return true;
+            case "bracketright": vk = 0xDD; return true;
+            case "backslash": vk = 0xDC; return true;
+            case "backquote": vk = 0xC0; return true;
+        }
+        if (k.Length >= 2 && k[0] == 'f')
+        {
+            int n;
+            if (int.TryParse(k.Substring(1), out n) && n >= 1 && n <= 24)
+            {
+                vk = (ushort)(0x6F + n);
+                return true;
+            }
+        }
+        if (k.Length == 1)
+        {
+            char ch = char.ToUpperInvariant(k[0]);
+            if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+            {
+                vk = ch;
+                return true;
+            }
+        }
+        vk = 0;
+        return false;
+    }
+
+    private static Dictionary<string, object> GetScreenInfo()
+    {
+        var screens = Screen.AllScreens;
+        var monitors = new List<object>();
+        for (int i = 0; i < screens.Length; i++)
+        {
+            var s = screens[i];
+            int cx = s.Bounds.X + s.Bounds.Width / 2;
+            int cy = s.Bounds.Y + s.Bounds.Height / 2;
+            monitors.Add(new Dictionary<string, object>
+            {
+                { "index", i },
+                { "deviceName", s.DeviceName },
+                { "primary", s.Primary },
+                { "bounds", new Dictionary<string, object> { { "x", s.Bounds.X }, { "y", s.Bounds.Y }, { "width", s.Bounds.Width }, { "height", s.Bounds.Height } } },
+                { "workArea", new Dictionary<string, object> { { "x", s.WorkingArea.X }, { "y", s.WorkingArea.Y }, { "width", s.WorkingArea.Width }, { "height", s.WorkingArea.Height } } },
+                { "dpiScale", Win32Helper.GetMonitorScale(cx, cy) }
+            });
+        }
+        Win32Helper.POINT pt;
+        Win32Helper.GetCursorPos(out pt);
+        return new Dictionary<string, object>
+        {
+            { "virtualBounds", new Dictionary<string, object> {
+                { "x", Win32Helper.GetSystemMetrics(Win32Helper.SM_XVIRTUALSCREEN) },
+                { "y", Win32Helper.GetSystemMetrics(Win32Helper.SM_YVIRTUALSCREEN) },
+                { "width", Win32Helper.GetSystemMetrics(Win32Helper.SM_CXVIRTUALSCREEN) },
+                { "height", Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN) }
+            }},
+            { "monitors", monitors },
+            { "cursor", new Dictionary<string, object> { { "x", pt.X }, { "y", pt.Y } } }
+        };
+    }
+
+    private static Dictionary<string, object> CaptureScreen(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var screens = Screen.AllScreens;
+        object monitorIndexObj = null;
+        int srcX, srcY, srcW, srcH;
+
+        if (p != null && p.ContainsKey("region") && p["region"] is Dictionary<string, object>)
+        {
+            var r = (Dictionary<string, object>)p["region"];
+            srcX = GetInt(r, "x", 0);
+            srcY = GetInt(r, "y", 0);
+            srcW = GetInt(r, "width", 0);
+            srcH = GetInt(r, "height", 0);
+        }
+        else if (p != null && p.ContainsKey("monitorIndex") && p["monitorIndex"] != null)
+        {
+            int idx = GetInt(p, "monitorIndex", 0);
+            if (idx < 0 || idx >= screens.Length)
+                throw new ArgumentOutOfRangeException("monitorIndex");
+            monitorIndexObj = idx;
+            var b = screens[idx].Bounds;
+            srcX = b.X; srcY = b.Y; srcW = b.Width; srcH = b.Height;
+        }
+        else
+        {
+            srcX = Win32Helper.GetSystemMetrics(Win32Helper.SM_XVIRTUALSCREEN);
+            srcY = Win32Helper.GetSystemMetrics(Win32Helper.SM_YVIRTUALSCREEN);
+            srcW = Win32Helper.GetSystemMetrics(Win32Helper.SM_CXVIRTUALSCREEN);
+            srcH = Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN);
+        }
+
+        if (srcW <= 0 || srcH <= 0)
+            throw new InvalidOperationException("Invalid capture bounds: " + srcW + "x" + srcH);
+
+        int maxWidth = GetInt(p, "maxWidth", 1280);
+        string format = GetStr(p, "format", "jpeg");
+        long quality = GetInt(p, "jpegQuality", 75);
+
+        using (var bmp = new Bitmap(srcW, srcH, PixelFormat.Format32bppRgb))
+        using (var gfx = Graphics.FromImage(bmp))
+        {
+            gfx.CopyFromScreen(srcX, srcY, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+            Bitmap finalBmp = bmp;
+            Bitmap resized = null;
+            int outW = srcW;
+            int outH = srcH;
+            try
+            {
+                if (maxWidth > 0 && srcW > maxWidth)
+                {
+                    double ratio = maxWidth / (double)srcW;
+                    outW = maxWidth;
+                    outH = Math.Max(1, (int)Math.Round(srcH * ratio));
+                    resized = new Bitmap(outW, outH);
+                    using (var rg = Graphics.FromImage(resized))
+                    {
+                        rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        rg.DrawImage(bmp, 0, 0, outW, outH);
+                    }
+                    finalBmp = resized;
+                }
+
+                using (var ms = new MemoryStream())
+                {
+                    string mimeType;
+                    if (format == "png")
+                    {
+                        finalBmp.Save(ms, ImageFormat.Png);
+                        mimeType = "image/png";
+                    }
+                    else
+                    {
+                        ImageCodecInfo codec = null;
+                        foreach (var enc in ImageCodecInfo.GetImageEncoders())
+                        {
+                            if (enc.MimeType == "image/jpeg") { codec = enc; break; }
+                        }
+                        using (var ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                            finalBmp.Save(ms, codec, ep);
+                        }
+                        mimeType = "image/jpeg";
+                    }
+
+                    return new Dictionary<string, object>
+                    {
+                        { "mimeType", mimeType },
+                        { "dataBase64", Convert.ToBase64String(ms.ToArray()) },
+                        { "originalBounds", new Dictionary<string, object> { { "x", srcX }, { "y", srcY }, { "width", srcW }, { "height", srcH } } },
+                        { "imageWidth", outW },
+                        { "imageHeight", outH },
+                        { "monitorIndex", monitorIndexObj },
+                        { "dpiScale", Win32Helper.GetMonitorScale(srcX + srcW / 2, srcY + srcH / 2) }
+                    };
+                }
+            }
+            finally
+            {
+                if (resized != null) resized.Dispose();
+            }
+        }
+    }
+
+    private static void WriteLine(object obj)
+    {
+        Console.Out.WriteLine(Json.Serialize(obj));
+        Console.Out.Flush();
+    }
+
+    [STAThread]
+    private static void Main()
+    {
+        var utf8NoBom = new UTF8Encoding(false);
+        Console.InputEncoding = utf8NoBom;
+        Console.OutputEncoding = utf8NoBom;
+        Win32Helper.EnableDpiAwareness();
+
+        WriteLine(new Dictionary<string, object> { { "ready", true } });
+
+        string line;
+        while ((line = Console.In.ReadLine()) != null)
+        {
+            line = line.Trim();
+            if (line.Length == 0) continue;
+
+            object id = null;
+            try
+            {
+                var req = Json.Deserialize<Dictionary<string, object>>(line);
+                if (req.ContainsKey("id")) id = req["id"];
+                string method = GetStr(req, "method", "");
+                var p = req.ContainsKey("params") ? req["params"] as Dictionary<string, object> : null;
+                object result;
+
+                switch (method)
+                {
+                    case "ping":
+                        result = new Dictionary<string, object> { { "ok", true }, { "desktop", Win32Helper.CheckInputDesktop() } };
+                        break;
+                    case "screen_info":
+                        result = GetScreenInfo();
+                        break;
+                    case "capture":
+                        result = CaptureScreen(p);
+                        break;
+                    case "move":
+                        Win32Helper.AssertDesktopAccessible();
+                        Win32Helper.MoveMouse(GetInt(p, "x", 0), GetInt(p, "y", 0));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "click":
+                        Win32Helper.AssertDesktopAccessible();
+                        Win32Helper.ClickMouse(GetInt(p, "x", 0), GetInt(p, "y", 0), GetStr(p, "button", "left"), GetInt(p, "clicks", 1));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "drag":
+                        Win32Helper.AssertDesktopAccessible();
+                        Win32Helper.DragMouse(GetInt(p, "fromX", 0), GetInt(p, "fromY", 0), GetInt(p, "toX", 0), GetInt(p, "toY", 0), GetStr(p, "button", "left"), GetInt(p, "steps", 12));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "scroll":
+                        Win32Helper.AssertDesktopAccessible();
+                        if (p != null && p.ContainsKey("x") && p["x"] != null && p.ContainsKey("y") && p["y"] != null)
+                        {
+                            Win32Helper.MoveMouse(GetInt(p, "x", 0), GetInt(p, "y", 0));
+                        }
+                        Win32Helper.ScrollMouse(GetInt(p, "deltaX", 0), GetInt(p, "deltaY", 0));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "type":
+                        Win32Helper.AssertDesktopAccessible();
+                        Win32Helper.TypeUnicode(GetStr(p, "text", ""));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "hotkey":
+                        Win32Helper.AssertDesktopAccessible();
+                        var keysObj = p != null && p.ContainsKey("keys") ? p["keys"] as System.Collections.ArrayList : null;
+                        if (keysObj == null || keysObj.Count == 0) throw new InvalidOperationException("No keys specified");
+                        var vks = new List<ushort>();
+                        var exts = new List<bool>();
+                        foreach (var ko in keysObj)
+                        {
+                            ushort vk;
+                            bool ext;
+                            if (!TryGetVk(Convert.ToString(ko), out vk, out ext))
+                                throw new InvalidOperationException("Unsupported key name: '" + ko + "'");
+                            vks.Add(vk);
+                            exts.Add(ext);
+                        }
+                        Win32Helper.PressHotkey(vks.ToArray(), exts.ToArray());
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "list_windows":
+                        result = new Dictionary<string, object> { { "windows", Win32Helper.ListWindows() } };
+                        break;
+                    case "focus_window":
+                        Win32Helper.AssertDesktopAccessible();
+                        var wins = Win32Helper.ListWindows();
+                        Dictionary<string, object> target = null;
+                        string hwndArg = GetStr(p, "hwnd", "");
+                        string titleArg = GetStr(p, "titleContains", "");
+                        foreach (var w in wins)
+                        {
+                            if (!string.IsNullOrEmpty(hwndArg) && string.Equals((string)w["hwnd"], hwndArg, StringComparison.OrdinalIgnoreCase))
+                            { target = w; break; }
+                            if (!string.IsNullOrEmpty(titleArg) && ((string)w["title"]).IndexOf(titleArg, StringComparison.OrdinalIgnoreCase) >= 0)
+                            { target = w; break; }
+                        }
+                        if (target == null) throw new InvalidOperationException("Window not found");
+                        long hwndVal = Convert.ToInt64((string)target["hwnd"], 16);
+                        Win32Helper.FocusWindow(hwndVal);
+                        target["minimized"] = false;
+                        target["active"] = true;
+                        result = target;
+                        break;
+                    case "clipboard_read":
+                        result = new Dictionary<string, object> { { "text", Clipboard.ContainsText() ? Clipboard.GetText() : "" } };
+                        break;
+                    case "clipboard_write":
+                        Clipboard.SetText(GetStr(p, "text", ""));
+                        result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "exit":
+                        WriteLine(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "result", new Dictionary<string, object> { { "ok", true } } } });
+                        return;
+                    default:
+                        throw new InvalidOperationException("Unknown method: " + method);
+                }
+
+                WriteLine(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "result", result } });
+            }
+            catch (Exception ex)
+            {
+                WriteLine(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", ex.Message } });
+            }
+        }
+    }
+}

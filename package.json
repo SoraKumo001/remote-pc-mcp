@@ -1,0 +1,33 @@
+{
+  "name": "remote-pc-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript MCP server with built-in OAuth 2.0 auth proxy (based on gemini-desktop-commander-mcp), Windows Computer Use, and optional Desktop Commander integration.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "remote-pc-mcp": "./dist/index.js"
+  },
+  "scripts": {
+    "build:helper": "node -e \"const {execFileSync}=require('child_process'),fs=require('fs'),p=require('path');if(process.platform!=='win32')process.exit(0);const outDir=p.join('dist','computer','drivers','windows');fs.mkdirSync(outDir,{recursive:true});const csc=p.join(process.env.WINDIR||'C:\\\\Windows','Microsoft.NET','Framework64','v4.0.30319','csc.exe');execFileSync(csc,['/nologo','/optimize+','/target:exe','/out:'+p.join(outDir,'win-helper.exe'),'/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.Extensions.dll',p.join('src','computer','drivers','windows','helper.cs')],{stdio:'inherit'});\"",
+    "build": "tsc -p tsconfig.json && npm run build:helper",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}
