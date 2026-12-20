@@ -160,24 +160,31 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | ツール | スコープ | 説明 |
 |---|---|---|
 | `screen_info` | `mcp:read` | モニタ一覧・解像度・DPI・仮想スクリーン座標・カーソル位置 |
-| `screen_capture` | `mcp:read` | 全画面 / モニタ / 領域キャプチャ（JPEG/PNG、リサイズ、`captureId` 返却） |
-| `window_list` | `mcp:read` | 表示中のトップレベルウィンドウ一覧（HWND・タイトル・座標） |
-| `clipboard_read` | `mcp:read` | クリップボードのテキスト読み取り |
+| `screen_capture` | `mcp:read` | 全画面 / ウィンドウ（`hwnd`・`activeWindowOnly`） / モニタ / 領域キャプチャ（JPEG/PNG、`overlayMarks` で Set-of-Mark 番号描画、`captureId` 返却） |
+| `window_list` | `mcp:read` | 表示中のトップレベルウィンドウ一覧（HWND・タイトル・プロセス名・座標） |
+| `clipboard_read` | `mcp:read` | クリップボード読み取り（`mode`: `text` / `image` / `files`） |
 | `ui_tree` | `mcp:read` | Windows UI Automation の要素ツリー取得（ブラウザの `focusDocument` 対応） |
 | `screen_ocr` | `mcp:read` | Windows 標準 OCR で画面テキストと座標を取得 |
 | `wait` | `mcp:read` | UI 安定待ち（0〜30000ms） |
+| `wait_for_ui` | `mcp:read` | 指定 UI Automation 要素の出現・消失をポーリング待機 |
+| `wait_for_ocr` | `mcp:read` | 指定 OCR テキストの出現・消失をポーリング待機 |
 | `mouse_move` / `mouse_click` | `mcp:write` | 移動・クリック（`image` / `normalized` / `physical` 座標変換対応） |
 | `mouse_drag` | `mcp:write` | ドラッグ＆ドロップ |
 | `mouse_scroll` | `mcp:write` | 垂直 / 水平スクロール |
 | `keyboard_type` | `mcp:write` | Unicode / 日本語テキスト入力（監査ログでは本文マスク） |
 | `keyboard_hotkey` | `mcp:write` | 単キー・複合キー（既定で `ctrl+alt+delete`, `win+r` をブロック） |
 | `window_focus` | `mcp:write` | ウィンドウの前面化 |
+| `window_manage` | `mcp:write` | ウィンドウの最大化・最小化・復元・移動・リサイズ・閉じる |
 | `clipboard_write` | `mcp:write` | クリップボードへのテキスト書き込み |
-| `ui_click` | `mcp:write` | UI Automation 要素を名前 / AutomationId / 種別で検索して操作 |
+| `clipboard_write_image` | `mcp:write` | クリップボードへの画像書き込み（Base64 / ローカルファイルパス） |
+| `ui_click` | `mcp:write` | UI Automation 要素を名前 / AutomationId / 種別・`index`・`focusDocument` で検索して操作 |
+| `ui_set_value` | `mcp:write` | UI Automation の `ValuePattern` で入力欄に直接値を設定（監査ログでは本文マスク） |
+| `app_launch` | `mcp:write` | `COMPUTER_USE_ALLOWED_APPS` に許可登録したアプリを起動 |
+| `open_url` | `mcp:write` | 許可スキーム・ホスト検証済み URL を既定ブラウザで開く |
 
 ---
 
-## 緊急停止（Kill Switch）
+## 緊急停止（Kill Switch）・ローカル管理 UI・アプリ保護
 
 以下のいずれかで操作系ツール（`mcp:write` および `dc_*`）を即座に停止できます。
 
@@ -186,8 +193,19 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
    ```powershell
    New-Item -ItemType File "$env:USERPROFILE\.config\remote-pc-mcp\STOP"
    ```
-   解除する時は `STOP` ファイルを削除してください。
+   解除する時は `STOP` ファイルを削除するか、ローカル管理 UI から再開（Reset）してください。
 3. **`COMPUTER_USE_READ_ONLY=true` で起動**（画面確認のみ許可）
+4. **ローカル限定管理 UI（`/_admin`）**
+   - ローカルの待ち受けポート上の `/_admin`（ループバック `127.0.0.1` / `::1` かつプロキシ転送ヘッダー無しの場合のみ許可、Tailscale Funnel からは常に `403`）。
+   - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
+
+### ウィンドウ保護・許可リスト起動の環境変数
+
+- `COMPUTER_USE_DENY_WINDOWS`: 操作を禁止するウィンドウタイトル／プロセス名の部分一致（カンマ区切り、例: `1password,bitwarden,keepass`）
+- `COMPUTER_USE_ALLOW_WINDOWS`: 操作を許可するウィンドウのみに限定する場合の部分一致リスト
+- `COMPUTER_USE_GUARD_CAPTURE`: `true` にすると、保護対象ウィンドウでの `screen_capture` / `screen_ocr` もブロック
+- `COMPUTER_USE_ALLOWED_APPS`: `app_launch` で起動を許可するアプリ（例: `notepad,calc,code=C:\Users\...\Code.exe`）
+- `COMPUTER_USE_ALLOW_OPEN_URL` / `COMPUTER_USE_ALLOWED_URL_SCHEMES` / `COMPUTER_USE_ALLOWED_URL_HOSTS`: `open_url` の有効化および許可スキーム・ホスト設定
 
 ---
 

@@ -25,7 +25,7 @@ function createMockDriver(): ComputerDriver {
       ],
       cursor: { x: 500, y: 500 },
     })),
-    captureScreen: vi.fn(async () => ({
+    captureScreen: vi.fn(async (opts) => ({
       mimeType: "image/jpeg" as const,
       dataBase64: Buffer.from("fake-jpeg").toString("base64"),
       originalBounds: { x: 0, y: 0, width: 1920, height: 1080 },
@@ -33,6 +33,20 @@ function createMockDriver(): ComputerDriver {
       imageHeight: 720,
       monitorIndex: 0,
       dpiScale: 1.25,
+      ...(opts.overlayMarks
+        ? {
+            marks: [
+              {
+                id: 1,
+                type: "Button",
+                name: "Save",
+                automationId: "btnSave",
+                bounds: { x: 100, y: 100, width: 80, height: 30 },
+                center: { x: 140, y: 115 },
+              },
+            ],
+          }
+        : {}),
     })),
     moveMouse: vi.fn(async () => {}),
     clickMouse: vi.fn(async () => {}),
@@ -60,8 +74,33 @@ function createMockDriver(): ComputerDriver {
       minimized: false,
       active: true,
     })),
+    manageWindow: vi.fn(async (opts) => ({
+      hwnd: opts.hwnd ?? "0x1234",
+      title: "Notepad",
+      className: "Notepad",
+      processId: 42,
+      bounds: {
+        x: opts.x ?? 10,
+        y: opts.y ?? 10,
+        width: opts.width ?? 800,
+        height: opts.height ?? 600,
+      },
+      minimized: opts.action === "minimize",
+      active: opts.action !== "minimize",
+      action: opts.action,
+      ...(opts.action === "close" ? { closed: true } : {}),
+    })),
     readClipboard: vi.fn(async () => "hello clipboard"),
+    readClipboardImage: vi.fn(async () => ({
+      hasImage: true,
+      mimeType: "image/png" as const,
+      dataBase64: Buffer.from("fake-png").toString("base64"),
+      width: 320,
+      height: 240,
+    })),
+    readClipboardFiles: vi.fn(async () => ["C:\\work\\sample.png"]),
     writeClipboard: vi.fn(async () => {}),
+    writeClipboardImage: vi.fn(async () => ({ width: 320, height: 240 })),
     getUiTree: vi.fn(async () => ({
       windowTitle: "Notepad",
       hwnd: "0x1234",
@@ -91,6 +130,17 @@ function createMockDriver(): ComputerDriver {
       offscreen: false,
       center: { x: 140, y: 115 },
       method: "invoke",
+    })),
+    setUiValue: vi.fn(async () => ({
+      id: 1,
+      depth: 0,
+      type: "Edit",
+      name: "Username",
+      automationId: "txtUser",
+      enabled: true,
+      offscreen: false,
+      center: { x: 200, y: 120 },
+      method: "value_pattern",
     })),
     ocrScreen: vi.fn(async () => ({
       target: "window:0x1234",
@@ -205,12 +255,141 @@ describe("Computer Use MCP tools", () => {
 
     await client.callTool({
       name: "ui_click",
-      arguments: { nameContains: "Save", controlType: "Button" },
+      arguments: { nameContains: "Save", controlType: "Button", index: 1, focusDocument: true },
     });
     expect(driver.clickUiElement).toHaveBeenCalledWith({
       nameContains: "Save",
       controlType: "Button",
+      index: 1,
+      focusDocument: true,
       method: "auto",
     });
+
+    // Window-targeted screen_capture
+    await client.callTool({
+      name: "screen_capture",
+      arguments: { hwnd: "0x1234" },
+    });
+    expect(driver.captureScreen).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hwnd: "0x1234", activeWindowOnly: false }),
+    );
+
+    // ui_set_value redacts value in audit log
+    await client.callTool({
+      name: "ui_set_value",
+      arguments: { automationId: "txtUser", value: "秘密入力値" },
+    });
+    expect(driver.setUiValue).toHaveBeenCalledWith(
+      expect.objectContaining({ automationId: "txtUser", value: "秘密入力値", index: 0 }),
+    );
+    const auditText2 = fs.readFileSync(path.join(confDir, "audit.jsonl"), "utf8");
+    expect(auditText2).not.toContain("秘密入力値");
+    expect(auditText2).toContain("<redacted length=5>");
+
+    // window_manage works and validates move/resize parameters
+    const badMove = await client.callTool({
+      name: "window_manage",
+      arguments: { hwnd: "0x1234", action: "move" },
+    });
+    expect(badMove.isError).toBe(true);
+
+    const resized = await client.callTool({
+      name: "window_manage",
+      arguments: { hwnd: "0x1234", action: "resize", width: 1000, height: 700 },
+    });
+    expect(resized.isError).not.toBe(true);
+    expect(driver.manageWindow).toHaveBeenCalledWith(
+      expect.objectContaining({ hwnd: "0x1234", action: "resize", width: 1000, height: 700 }),
+    );
+
+    // wait_for_ui polls until element appears
+    vi.mocked(driver.getUiTree)
+      .mockResolvedValueOnce({
+        windowTitle: "Notepad",
+        hwnd: "0x1234",
+        count: 0,
+        truncated: false,
+        elements: [],
+      })
+      .mockResolvedValueOnce({
+        windowTitle: "Notepad",
+        hwnd: "0x1234",
+        count: 1,
+        truncated: false,
+        elements: [
+          {
+            id: 1,
+            depth: 1,
+            type: "Button",
+            name: "OK",
+            automationId: "btnOk",
+            enabled: true,
+            offscreen: false,
+          },
+        ],
+      });
+    const waitUiRes = await client.callTool({
+      name: "wait_for_ui",
+      arguments: { automationId: "btnOk", timeoutMs: 2000, intervalMs: 100 },
+    });
+    const waitUiJson = JSON.parse((waitUiRes.content as Array<{ text: string }>)[0]!.text);
+    expect(waitUiJson.matched).toBe(true);
+    expect(waitUiJson.polls).toBe(2);
+
+    // wait_for_ocr polls until text disappears
+    vi.mocked(driver.ocrScreen)
+      .mockResolvedValueOnce({
+        target: "window:0x1234",
+        language: "ja",
+        originalBounds: { x: 0, y: 0, width: 800, height: 600 },
+        count: 1,
+        truncated: false,
+        lines: [{ text: "読み込み中", bounds: { x: 0, y: 0, width: 100, height: 20 }, center: { x: 50, y: 10 } }],
+      })
+      .mockResolvedValueOnce({
+        target: "window:0x1234",
+        language: "ja",
+        originalBounds: { x: 0, y: 0, width: 800, height: 600 },
+        count: 0,
+        truncated: false,
+        lines: [],
+      });
+    const waitOcrRes = await client.callTool({
+      name: "wait_for_ocr",
+      arguments: { textContains: "読み込み中", condition: "disappear", timeoutMs: 2000, intervalMs: 200 },
+    });
+    const waitOcrJson = JSON.parse((waitOcrRes.content as Array<{ text: string }>)[0]!.text);
+    expect(waitOcrJson.matched).toBe(true);
+    expect(waitOcrJson.polls).toBe(2);
+
+    // Set-of-Mark capture returns marks[]
+    const somRes = await client.callTool({
+      name: "screen_capture",
+      arguments: { overlayMarks: true, maxMarks: 20 },
+    });
+    const somMeta = JSON.parse((somRes.content as Array<{ text?: string }>)[1]!.text!);
+    expect(somMeta.marks).toHaveLength(1);
+    expect(somMeta.marks[0].id).toBe(1);
+
+    // Clipboard image & files modes + clipboard_write_image
+    const clipImgRes = await client.callTool({
+      name: "clipboard_read",
+      arguments: { mode: "image" },
+    });
+    expect((clipImgRes.content as Array<{ type: string }>)[0]?.type).toBe("image");
+
+    const clipFilesRes = await client.callTool({
+      name: "clipboard_read",
+      arguments: { mode: "files" },
+    });
+    const clipFilesJson = JSON.parse((clipFilesRes.content as Array<{ text: string }>)[0]!.text);
+    expect(clipFilesJson.files).toEqual(["C:\\work\\sample.png"]);
+
+    const clipWriteImg = await client.callTool({
+      name: "clipboard_write_image",
+      arguments: { dataBase64: Buffer.from("fake-png").toString("base64") },
+    });
+    expect(clipWriteImg.isError).not.toBe(true);
+    expect(driver.writeClipboardImage).toHaveBeenCalled();
   });
 });

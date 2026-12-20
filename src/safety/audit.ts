@@ -48,7 +48,12 @@ export class AuditLogger {
   private sanitize(tool: string, details: Record<string, unknown>): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(details)) {
-      if (tool === "keyboard_type" && k === "text" && !this.logTypeText && typeof v === "string") {
+      if (
+        ((tool === "keyboard_type" && k === "text") ||
+          (tool === "ui_set_value" && k === "value")) &&
+        !this.logTypeText &&
+        typeof v === "string"
+      ) {
         out[k] = `<redacted length=${v.length}>`;
       } else if (SENSITIVE_KEY_RE.test(k) && typeof v === "string") {
         out[k] = `<redacted length=${v.length}>`;
@@ -73,6 +78,27 @@ export class AuditLogger {
       fs.appendFileSync(this.logFile, `${line}\n`, "utf8");
     } catch {
       // Never break tool execution due to audit log write failure
+    }
+  }
+
+  readRecent(limit = 50): AuditEntry[] {
+    const cap = Math.max(1, Math.min(500, limit));
+    try {
+      if (!fs.existsSync(this.logFile)) return [];
+      const raw = fs.readFileSync(this.logFile, "utf8");
+      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const slice = lines.slice(-cap);
+      const out: AuditEntry[] = [];
+      for (const l of slice) {
+        try {
+          out.push(JSON.parse(l) as AuditEntry);
+        } catch {
+          // ignore malformed line
+        }
+      }
+      return out.reverse();
+    } catch {
+      return [];
     }
   }
 }

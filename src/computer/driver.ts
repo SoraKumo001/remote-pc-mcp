@@ -20,12 +20,26 @@ export interface ScreenInfo {
   cursor: { x: number; y: number };
 }
 
+export interface CaptureMark {
+  id: number;
+  type: string;
+  name: string;
+  automationId: string;
+  bounds: Rect;
+  center: { x: number; y: number };
+}
+
 export interface CaptureOptions {
+  hwnd?: string;
+  activeWindowOnly?: boolean;
   monitorIndex?: number;
   region?: Rect;
   maxWidth: number;
   format: "jpeg" | "png";
   jpegQuality: number;
+  overlayMarks?: boolean;
+  focusDocument?: boolean;
+  maxMarks?: number;
 }
 
 export interface CaptureResult {
@@ -36,6 +50,15 @@ export interface CaptureResult {
   imageHeight: number;
   monitorIndex: number | null;
   dpiScale: number;
+  marks?: CaptureMark[];
+}
+
+export interface ClipboardImageResult {
+  hasImage: boolean;
+  mimeType?: "image/png";
+  dataBase64?: string;
+  width?: number;
+  height?: number;
 }
 
 export type MouseButton = "left" | "right" | "middle";
@@ -68,6 +91,7 @@ export interface WindowInfo {
   title: string;
   className: string;
   processId: number;
+  processName?: string;
   bounds: Rect;
   minimized: boolean;
   active: boolean;
@@ -135,10 +159,45 @@ export interface ScreenOcrResult {
 
 export interface UiClickOptions {
   hwnd?: string;
+  focusDocument?: boolean;
   nameContains?: string;
   automationId?: string;
   controlType?: string;
+  index?: number;
   method?: "auto" | "invoke" | "mouse";
+}
+
+export interface UiSetValueOptions {
+  hwnd?: string;
+  focusDocument?: boolean;
+  nameContains?: string;
+  automationId?: string;
+  controlType?: string;
+  index?: number;
+  value: string;
+}
+
+export type WindowManageAction =
+  | "maximize"
+  | "minimize"
+  | "restore"
+  | "move"
+  | "resize"
+  | "close";
+
+export interface WindowManageOptions {
+  hwnd?: string;
+  titleContains?: string;
+  action: WindowManageAction;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface WindowManageResult extends WindowInfo {
+  action: WindowManageAction;
+  closed?: boolean;
 }
 
 export interface ComputerDriver {
@@ -155,9 +214,16 @@ export interface ComputerDriver {
   pressHotkey(keys: string[]): Promise<void>;
   listWindows(): Promise<WindowInfo[]>;
   focusWindow(target: { hwnd?: string; titleContains?: string }): Promise<WindowInfo>;
+  manageWindow(opts: WindowManageOptions): Promise<WindowManageResult>;
   readClipboard(): Promise<string>;
+  readClipboardImage?(maxWidth?: number): Promise<ClipboardImageResult>;
+  readClipboardFiles?(): Promise<string[]>;
   writeClipboard(text: string): Promise<void>;
+  writeClipboardImage?(opts: { dataBase64?: string; filePath?: string }): Promise<{ width: number; height: number }>;
   getUiTree(opts: UiTreeOptions): Promise<UiTreeResult>;
   clickUiElement(opts: UiClickOptions): Promise<UiElementInfo>;
+  setUiValue(opts: UiSetValueOptions): Promise<UiElementInfo>;
   ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult>;
+  launchApp?(command: string, args: string[]): Promise<{ pid?: number }>;
+  openUrl?(url: string): Promise<void>;
 }

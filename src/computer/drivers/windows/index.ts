@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type {
   CaptureOptions,
   CaptureResult,
+  ClipboardImageResult,
   ComputerDriver,
   MouseClickOptions,
   MouseDragOptions,
@@ -15,9 +16,12 @@ import type {
   ScreenOcrResult,
   UiClickOptions,
   UiElementInfo,
+  UiSetValueOptions,
   UiTreeOptions,
   UiTreeResult,
   WindowInfo,
+  WindowManageOptions,
+  WindowManageResult,
 } from "../../driver.js";
 
 interface PendingCall {
@@ -206,13 +210,18 @@ export class WindowsComputerDriver implements ComputerDriver {
     return this.call<CaptureResult>(
       "capture",
       {
+        hwnd: opts.hwnd,
+        activeWindowOnly: opts.activeWindowOnly,
         monitorIndex: opts.monitorIndex,
         region: opts.region,
         maxWidth: opts.maxWidth,
         format: opts.format,
         jpegQuality: opts.jpegQuality,
+        overlayMarks: opts.overlayMarks,
+        focusDocument: opts.focusDocument,
+        maxMarks: opts.maxMarks,
       },
-      20000,
+      25000,
     );
   }
 
@@ -266,13 +275,30 @@ export class WindowsComputerDriver implements ComputerDriver {
     return this.call<WindowInfo>("focus_window", target);
   }
 
+  async manageWindow(opts: WindowManageOptions): Promise<WindowManageResult> {
+    return this.call<WindowManageResult>("manage_window", opts as unknown as Record<string, unknown>);
+  }
+
   async readClipboard(): Promise<string> {
     const res = await this.call<{ text: string }>("clipboard_read");
     return res.text ?? "";
   }
 
+  async readClipboardImage(maxWidth = 1280): Promise<ClipboardImageResult> {
+    return this.call<ClipboardImageResult>("clipboard_read_image", { maxWidth }, 15000);
+  }
+
+  async readClipboardFiles(): Promise<string[]> {
+    const res = await this.call<{ files: string[] }>("clipboard_read_files");
+    return res.files ?? [];
+  }
+
   async writeClipboard(text: string): Promise<void> {
     await this.call("clipboard_write", { text });
+  }
+
+  async writeClipboardImage(opts: { dataBase64?: string; filePath?: string }): Promise<{ width: number; height: number }> {
+    return this.call<{ width: number; height: number }>("clipboard_write_image", opts, 15000);
   }
 
   async getUiTree(opts: UiTreeOptions): Promise<UiTreeResult> {
@@ -283,7 +309,32 @@ export class WindowsComputerDriver implements ComputerDriver {
     return this.call<UiElementInfo>("ui_click", opts as Record<string, unknown>, 15000);
   }
 
+  async setUiValue(opts: UiSetValueOptions): Promise<UiElementInfo> {
+    return this.call<UiElementInfo>("ui_set_value", opts as unknown as Record<string, unknown>, 20000);
+  }
+
   async ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult> {
     return this.call<ScreenOcrResult>("screen_ocr", opts as Record<string, unknown>, 30000);
+  }
+
+  async launchApp(command: string, args: string[]): Promise<{ pid?: number }> {
+    const child = spawn(command, args, {
+      detached: true,
+      shell: false,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    child.unref();
+    return { pid: child.pid };
+  }
+
+  async openUrl(url: string): Promise<void> {
+    const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+      detached: true,
+      shell: false,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
   }
 }

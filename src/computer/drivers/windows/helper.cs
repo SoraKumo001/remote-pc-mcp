@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -106,11 +107,23 @@ internal static class Win32Helper
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
     [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    public const int SW_MAXIMIZE = 3;
+    public const int SW_MINIMIZE = 6;
+    public const int SW_RESTORE = 9;
+    public const uint WM_CLOSE = 0x0010;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
 
     public static void EnableDpiAwareness()
     {
@@ -320,12 +333,22 @@ internal static class Win32Helper
 
             uint pid;
             GetWindowThreadProcessId(hWnd, out pid);
+            string procName = "";
+            try
+            {
+                using (var proc = Process.GetProcessById((int)pid))
+                {
+                    procName = proc.ProcessName ?? "";
+                }
+            }
+            catch { }
             list.Add(new Dictionary<string, object>
             {
                 { "hwnd", "0x" + hWnd.ToInt64().ToString("X") },
                 { "title", title },
                 { "className", clsSb.ToString() },
                 { "processId", pid },
+                { "processName", procName },
                 { "bounds", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "width", w }, { "height", h } } },
                 { "minimized", IsIconic(hWnd) },
                 { "active", hWnd == fg }
@@ -475,6 +498,22 @@ internal static class Program
             srcW = GetInt(r, "width", 0);
             srcH = GetInt(r, "height", 0);
         }
+        else if (GetBool(p, "activeWindowOnly", false) || !string.IsNullOrEmpty(GetStr(p, "hwnd", "")))
+        {
+            IntPtr hWnd;
+            string hwndArg = GetStr(p, "hwnd", "");
+            if (!string.IsNullOrEmpty(hwndArg))
+                hWnd = new IntPtr(Convert.ToInt64(hwndArg, 16));
+            else
+                hWnd = Win32Helper.GetForegroundWindow();
+            Win32Helper.RECT wr;
+            if (hWnd == IntPtr.Zero || !Win32Helper.GetWindowRect(hWnd, out wr))
+                throw new InvalidOperationException("Target window bounds unavailable");
+            srcX = wr.Left;
+            srcY = wr.Top;
+            srcW = wr.Right - wr.Left;
+            srcH = wr.Bottom - wr.Top;
+        }
         else if (p != null && p.ContainsKey("monitorIndex") && p["monitorIndex"] != null)
         {
             int idx = GetInt(p, "monitorIndex", 0);
@@ -523,6 +562,12 @@ internal static class Program
                     finalBmp = resized;
                 }
 
+                List<object> marks = null;
+                if (GetBool(p, "overlayMarks", false))
+                {
+                    marks = DrawSetOfMarks(finalBmp, p, srcX, srcY, srcW, srcH, outW, outH);
+                }
+
                 using (var ms = new MemoryStream())
                 {
                     string mimeType;
@@ -546,7 +591,7 @@ internal static class Program
                         mimeType = "image/jpeg";
                     }
 
-                    return new Dictionary<string, object>
+                    var res = new Dictionary<string, object>
                     {
                         { "mimeType", mimeType },
                         { "dataBase64", Convert.ToBase64String(ms.ToArray()) },
@@ -556,11 +601,188 @@ internal static class Program
                         { "monitorIndex", monitorIndexObj },
                         { "dpiScale", Win32Helper.GetMonitorScale(srcX + srcW / 2, srcY + srcH / 2) }
                     };
+                    if (marks != null) res["marks"] = marks;
+                    return res;
                 }
             }
             finally
             {
                 if (resized != null) resized.Dispose();
+            }
+        }
+    }
+
+    private static List<object> DrawSetOfMarks(
+        Bitmap canvas,
+        Dictionary<string, object> p,
+        int srcX,
+        int srcY,
+        int srcW,
+        int srcH,
+        int outW,
+        int outH)
+    {
+        var marks = new List<object>();
+        int maxMarks = Math.Max(1, Math.Min(150, GetInt(p, "maxMarks", 60)));
+        var uiParams = new Dictionary<string, object>
+        {
+            { "hwnd", GetStr(p, "hwnd", "") },
+            { "focusDocument", GetBool(p, "focusDocument", false) },
+            { "interactiveOnly", true },
+            { "maxElements", maxMarks * 2 },
+            { "maxDepth", 14 }
+        };
+        Dictionary<string, object> tree;
+        try
+        {
+            tree = GetUiTree(uiParams);
+        }
+        catch
+        {
+            return marks;
+        }
+        var elements = tree.ContainsKey("elements") ? tree["elements"] as List<object> : null;
+        if (elements == null || elements.Count == 0) return marks;
+
+        double scaleX = outW / (double)srcW;
+        double scaleY = outH / (double)srcH;
+
+        using (var g = Graphics.FromImage(canvas))
+        using (var pen = new Pen(Color.FromArgb(220, 239, 68, 68), 2f))
+        using (var badgeBg = new SolidBrush(Color.FromArgb(230, 220, 38, 38)))
+        using (var badgeFg = new SolidBrush(Color.White))
+        using (var font = new Font("Segoe UI", 9f, System.Drawing.FontStyle.Bold))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int markId = 1;
+            foreach (var item in elements)
+            {
+                if (markId > maxMarks) break;
+                var d = item as Dictionary<string, object>;
+                if (d == null || !d.ContainsKey("bounds")) continue;
+                var b = d["bounds"] as Dictionary<string, object>;
+                if (b == null) continue;
+                int bx = GetInt(b, "x", 0);
+                int by = GetInt(b, "y", 0);
+                int bw = GetInt(b, "width", 0);
+                int bh = GetInt(b, "height", 0);
+                if (bw <= 2 || bh <= 2) continue;
+                if (bx + bw <= srcX || by + bh <= srcY || bx >= srcX + srcW || by >= srcY + srcH) continue;
+
+                float dx = (float)((bx - srcX) * scaleX);
+                float dy = (float)((by - srcY) * scaleY);
+                float dw = Math.Max(4f, (float)(bw * scaleX));
+                float dh = Math.Max(4f, (float)(bh * scaleY));
+
+                g.DrawRectangle(pen, dx, dy, dw, dh);
+                string label = markId.ToString();
+                var sz = g.MeasureString(label, font);
+                float lx = Math.Max(0f, Math.Min(outW - sz.Width - 2f, dx));
+                float ly = Math.Max(0f, Math.Min(outH - sz.Height - 2f, dy - sz.Height + 2f < 0 ? dy : dy - sz.Height + 2f));
+                g.FillRectangle(badgeBg, lx, ly, sz.Width + 2f, sz.Height);
+                g.DrawString(label, font, badgeFg, lx + 1f, ly);
+
+                marks.Add(new Dictionary<string, object>
+                {
+                    { "id", markId },
+                    { "type", GetStr(d, "type", "") },
+                    { "name", GetStr(d, "name", "") },
+                    { "automationId", GetStr(d, "automationId", "") },
+                    { "bounds", b },
+                    { "center", new Dictionary<string, object> { { "x", bx + bw / 2 }, { "y", by + bh / 2 } } }
+                });
+                markId++;
+            }
+        }
+        return marks;
+    }
+
+    private static Dictionary<string, object> ReadClipboardImage(Dictionary<string, object> p)
+    {
+        if (!Clipboard.ContainsImage())
+        {
+            return new Dictionary<string, object> { { "hasImage", false } };
+        }
+        int maxWidth = GetInt(p, "maxWidth", 1280);
+        using (var img = Clipboard.GetImage())
+        {
+            if (img == null) return new Dictionary<string, object> { { "hasImage", false } };
+            int outW = img.Width;
+            int outH = img.Height;
+            Bitmap resized = null;
+            Image finalImg = img;
+            try
+            {
+                if (maxWidth > 0 && img.Width > maxWidth)
+                {
+                    double ratio = maxWidth / (double)img.Width;
+                    outW = maxWidth;
+                    outH = Math.Max(1, (int)Math.Round(img.Height * ratio));
+                    resized = new Bitmap(outW, outH);
+                    using (var rg = Graphics.FromImage(resized))
+                    {
+                        rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        rg.DrawImage(img, 0, 0, outW, outH);
+                    }
+                    finalImg = resized;
+                }
+                using (var ms = new MemoryStream())
+                {
+                    finalImg.Save(ms, ImageFormat.Png);
+                    return new Dictionary<string, object>
+                    {
+                        { "hasImage", true },
+                        { "mimeType", "image/png" },
+                        { "dataBase64", Convert.ToBase64String(ms.ToArray()) },
+                        { "width", outW },
+                        { "height", outH }
+                    };
+                }
+            }
+            finally
+            {
+                if (resized != null) resized.Dispose();
+            }
+        }
+    }
+
+    private static Dictionary<string, object> ReadClipboardFiles()
+    {
+        var files = new List<string>();
+        if (Clipboard.ContainsFileDropList())
+        {
+            var list = Clipboard.GetFileDropList();
+            foreach (string f in list) files.Add(f);
+        }
+        return new Dictionary<string, object> { { "files", files } };
+    }
+
+    private static Dictionary<string, object> WriteClipboardImage(Dictionary<string, object> p)
+    {
+        string b64 = GetStr(p, "dataBase64", "");
+        string filePath = GetStr(p, "filePath", "");
+        if (string.IsNullOrEmpty(b64) && string.IsNullOrEmpty(filePath))
+            throw new InvalidOperationException("Provide either dataBase64 or filePath");
+
+        if (!string.IsNullOrEmpty(b64))
+        {
+            byte[] bytes = Convert.FromBase64String(b64);
+            using (var ms = new MemoryStream(bytes))
+            using (var loaded = Image.FromStream(ms))
+            using (var bmp = new Bitmap(loaded))
+            {
+                Clipboard.SetImage(bmp);
+                return new Dictionary<string, object> { { "width", bmp.Width }, { "height", bmp.Height } };
+            }
+        }
+        else
+        {
+            if (!File.Exists(filePath)) throw new FileNotFoundException("Image file not found", filePath);
+            using (var img = Image.FromFile(filePath))
+            using (var bmp = new Bitmap(img))
+            {
+                Clipboard.SetImage(bmp);
+                return new Dictionary<string, object> { { "width", bmp.Width }, { "height", bmp.Height } };
             }
         }
     }
@@ -1012,24 +1234,30 @@ internal static class Program
         }
     }
 
-    private static Dictionary<string, object> ClickUiElement(Dictionary<string, object> p)
+    private static AutomationElement FindUiElement(Dictionary<string, object> p)
     {
-        Win32Helper.AssertDesktopAccessible();
-        var root = ResolveRootElement(p);
+        var windowRoot = ResolveRootElement(p);
+        var root = windowRoot;
+        if (GetBool(p, "focusDocument", false))
+        {
+            var doc = FindDocumentElement(windowRoot);
+            if (doc != null) root = doc;
+        }
+
         string nameContains = GetStr(p, "nameContains", "").Trim().ToLowerInvariant();
         string automationId = GetStr(p, "automationId", "").Trim();
         string controlType = GetStr(p, "controlType", "").Trim().ToLowerInvariant();
-        string method = GetStr(p, "method", "auto").Trim().ToLowerInvariant();
+        int targetIndex = Math.Max(0, GetInt(p, "index", 0));
         if (string.IsNullOrEmpty(nameContains) && string.IsNullOrEmpty(automationId))
             throw new InvalidOperationException("Provide nameContains or automationId");
 
         var walker = TreeWalker.ControlViewWalker;
         var queue = new Queue<KeyValuePair<AutomationElement, int>>();
         queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
-        AutomationElement found = null;
         int visited = 0;
+        int matchedCount = 0;
 
-        while (queue.Count > 0 && visited < 1500)
+        while (queue.Count > 0 && visited < 2000)
         {
             var item = queue.Dequeue();
             var el = item.Key;
@@ -1053,14 +1281,14 @@ internal static class Program
 
                     if (ok)
                     {
-                        found = el;
-                        break;
+                        if (matchedCount == targetIndex) return el;
+                        matchedCount++;
                     }
                 }
                 catch { continue; }
             }
 
-            if (depth < 12)
+            if (depth < 14)
             {
                 try
                 {
@@ -1075,7 +1303,16 @@ internal static class Program
             }
         }
 
-        if (found == null) throw new InvalidOperationException("UI element not found");
+        if (matchedCount > 0)
+            throw new InvalidOperationException("UI element index " + targetIndex + " out of range (matched " + matchedCount + " element(s))");
+        throw new InvalidOperationException("UI element not found");
+    }
+
+    private static Dictionary<string, object> ClickUiElement(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var found = FindUiElement(p);
+        string method = GetStr(p, "method", "auto").Trim().ToLowerInvariant();
 
         string usedMethod = "mouse";
         object patObj;
@@ -1111,6 +1348,138 @@ internal static class Program
         var info = ElementToDict(found, 1, 0);
         info["method"] = usedMethod;
         return info;
+    }
+
+    private static Dictionary<string, object> SetUiValue(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var found = FindUiElement(p);
+        string value = GetStr(p, "value", "");
+
+        string usedMethod = "value_pattern";
+        object patObj;
+        bool setViaPattern = false;
+        if (found.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+        {
+            var vp = patObj as ValuePattern;
+            if (vp != null && !vp.Current.IsReadOnly)
+            {
+                try { found.SetFocus(); } catch { }
+                vp.SetValue(value);
+                setViaPattern = true;
+            }
+        }
+
+        if (!setViaPattern)
+        {
+            usedMethod = "keyboard_fallback";
+            try { found.SetFocus(); } catch { }
+            Rect r = found.Current.BoundingRectangle;
+            if (!r.IsEmpty && r.Width > 0 && r.Height > 0)
+            {
+                int cx = (int)Math.Round(r.X + r.Width / 2.0);
+                int cy = (int)Math.Round(r.Y + r.Height / 2.0);
+                Win32Helper.ClickMouse(cx, cy, "left", 1);
+                Thread.Sleep(40);
+            }
+            Win32Helper.PressHotkey(new ushort[] { 0x11, (ushort)'A' }, new bool[] { false, false });
+            Thread.Sleep(25);
+            if (string.IsNullOrEmpty(value))
+            {
+                Win32Helper.PressHotkey(new ushort[] { 0x08 }, new bool[] { false });
+            }
+            else
+            {
+                Win32Helper.TypeUnicode(value);
+            }
+        }
+
+        var info = ElementToDict(found, 1, 0);
+        info["method"] = usedMethod;
+        return info;
+    }
+
+    private static Dictionary<string, object> ManageWindow(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var wins = Win32Helper.ListWindows();
+        Dictionary<string, object> target = null;
+        string hwndArg = GetStr(p, "hwnd", "");
+        string titleArg = GetStr(p, "titleContains", "");
+        foreach (var w in wins)
+        {
+            if (!string.IsNullOrEmpty(hwndArg) && string.Equals((string)w["hwnd"], hwndArg, StringComparison.OrdinalIgnoreCase))
+            { target = w; break; }
+            if (!string.IsNullOrEmpty(titleArg) && ((string)w["title"]).IndexOf(titleArg, StringComparison.OrdinalIgnoreCase) >= 0)
+            { target = w; break; }
+        }
+        if (target == null) throw new InvalidOperationException("Window not found");
+
+        string action = GetStr(p, "action", "").Trim().ToLowerInvariant();
+        long hwndVal = Convert.ToInt64((string)target["hwnd"], 16);
+        var hWnd = new IntPtr(hwndVal);
+
+        switch (action)
+        {
+            case "maximize":
+                Win32Helper.ShowWindow(hWnd, Win32Helper.SW_MAXIMIZE);
+                Thread.Sleep(40);
+                break;
+            case "minimize":
+                Win32Helper.ShowWindow(hWnd, Win32Helper.SW_MINIMIZE);
+                Thread.Sleep(40);
+                break;
+            case "restore":
+                Win32Helper.ShowWindow(hWnd, Win32Helper.SW_RESTORE);
+                Thread.Sleep(40);
+                break;
+            case "move":
+            case "resize":
+                if (Win32Helper.IsIconic(hWnd) || Win32Helper.IsZoomed(hWnd))
+                {
+                    Win32Helper.ShowWindow(hWnd, Win32Helper.SW_RESTORE);
+                    Thread.Sleep(40);
+                }
+                bool hasPos = p != null && p.ContainsKey("x") && p["x"] != null && p.ContainsKey("y") && p["y"] != null;
+                bool hasSize = p != null && p.ContainsKey("width") && p["width"] != null && p.ContainsKey("height") && p["height"] != null;
+                if (action == "move" && !hasPos) throw new InvalidOperationException("Provide x and y for move");
+                if (action == "resize" && !hasSize) throw new InvalidOperationException("Provide width and height for resize");
+                uint flags = Win32Helper.SWP_NOZORDER | Win32Helper.SWP_NOACTIVATE;
+                if (!hasPos) flags |= Win32Helper.SWP_NOMOVE;
+                if (!hasSize) flags |= Win32Helper.SWP_NOSIZE;
+                int nx = hasPos ? GetInt(p, "x", 0) : 0;
+                int ny = hasPos ? GetInt(p, "y", 0) : 0;
+                int nw = hasSize ? GetInt(p, "width", 0) : 0;
+                int nh = hasSize ? GetInt(p, "height", 0) : 0;
+                if (!Win32Helper.SetWindowPos(hWnd, IntPtr.Zero, nx, ny, nw, nh, flags))
+                    throw new InvalidOperationException("SetWindowPos failed");
+                Thread.Sleep(40);
+                break;
+            case "close":
+                if (!Win32Helper.PostMessage(hWnd, Win32Helper.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                    throw new InvalidOperationException("PostMessage(WM_CLOSE) failed");
+                target["action"] = action;
+                target["closed"] = true;
+                return target;
+            default:
+                throw new InvalidOperationException("Unsupported window_manage action: " + action);
+        }
+
+        Win32Helper.RECT wr;
+        if (Win32Helper.GetWindowRect(hWnd, out wr))
+        {
+            target["bounds"] = new Dictionary<string, object>
+            {
+                { "x", wr.Left },
+                { "y", wr.Top },
+                { "width", wr.Right - wr.Left },
+                { "height", wr.Bottom - wr.Top }
+            };
+        }
+        target["minimized"] = Win32Helper.IsIconic(hWnd);
+        target["active"] = Win32Helper.GetForegroundWindow() == hWnd;
+        target["action"] = action;
+        return target;
     }
 
     private static void WriteLine(object obj)
@@ -1225,18 +1594,33 @@ internal static class Program
                         target["active"] = true;
                         result = target;
                         break;
+                    case "manage_window":
+                        result = ManageWindow(p);
+                        break;
                     case "clipboard_read":
                         result = new Dictionary<string, object> { { "text", Clipboard.ContainsText() ? Clipboard.GetText() : "" } };
+                        break;
+                    case "clipboard_read_image":
+                        result = ReadClipboardImage(p);
+                        break;
+                    case "clipboard_read_files":
+                        result = ReadClipboardFiles();
                         break;
                     case "clipboard_write":
                         Clipboard.SetText(GetStr(p, "text", ""));
                         result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "clipboard_write_image":
+                        result = WriteClipboardImage(p);
                         break;
                     case "ui_tree":
                         result = GetUiTree(p);
                         break;
                     case "ui_click":
                         result = ClickUiElement(p);
+                        break;
+                    case "ui_set_value":
+                        result = SetUiValue(p);
                         break;
                     case "screen_ocr":
                         result = RunScreenOcr(p);

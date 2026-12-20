@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { LocalAdminService } from "./admin/routes.js";
 import { OAuthService, readRequestBody, sendJson, BodyReadError } from "./auth/routes.js";
 import { ensureSecrets } from "./auth/secrets.js";
 import { OAuthStore } from "./auth/store.js";
@@ -46,6 +47,7 @@ export async function createApp(
     config.computerUseAuditLog,
     config.computerUseAuditTypeText,
   );
+  const admin = new LocalAdminService({ config, store, killSwitch, audit });
 
   let driver: ComputerDriver | null = null;
   if (customDriver !== undefined) {
@@ -226,6 +228,10 @@ export async function createApp(
         } else {
           res.end();
         }
+        return;
+      }
+
+      if (await admin.handleRequest(req, res, url)) {
         return;
       }
 

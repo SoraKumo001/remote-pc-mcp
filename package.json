@@ -29,5 +29,8 @@
     "tsx": "^4.19.0",
     "typescript": "^5.8.0",
     "vitest": "^5.1.2"
-  }
+  },
+  "main": "index.js",
+  "repository": "https://github.com/SoraKumo001/remote-pc-mcp.git",
+  "author": "sora kumo <info@croud.jp>"
 }

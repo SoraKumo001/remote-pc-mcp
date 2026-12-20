@@ -50,6 +50,13 @@ export interface AppConfig {
   computerUseBlockedHotkeys: Set<string>;
   computerUseAuditLog: boolean;
   computerUseAuditTypeText: boolean;
+  computerUseDenyWindows: string[];
+  computerUseAllowWindows: string[];
+  computerUseGuardCapture: boolean;
+  computerUseAllowedApps: Map<string, string>;
+  computerUseAllowOpenUrl: boolean;
+  computerUseAllowedUrlSchemes: Set<string>;
+  computerUseAllowedUrlHosts: Set<string>;
 }
 
 function expandHome(p: string): string {
@@ -121,6 +128,33 @@ export function loadConfig(): AppConfig {
   const dcArgsRaw =
     process.env.DESKTOP_COMMANDER_ARGS ?? "-y,@wonderwhy-er/desktop-commander";
 
+  const parseLowerList = (raw?: string): string[] =>
+    (raw ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+  const computerUseAllowedApps = new Map<string, string>();
+  for (const entry of (process.env.COMPUTER_USE_ALLOWED_APPS ?? "").split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      const alias = trimmed.slice(0, eq).trim().toLowerCase();
+      const target = trimmed.slice(eq + 1).trim();
+      if (alias && target) computerUseAllowedApps.set(alias, target);
+    } else {
+      computerUseAllowedApps.set(trimmed.toLowerCase(), trimmed);
+    }
+  }
+
+  const computerUseAllowedUrlSchemes = new Set(
+    parseLowerList(process.env.COMPUTER_USE_ALLOWED_URL_SCHEMES ?? "https,http"),
+  );
+  const computerUseAllowedUrlHosts = new Set(
+    parseLowerList(process.env.COMPUTER_USE_ALLOWED_URL_HOSTS),
+  );
+
   return {
     listenHost,
     listenPort,
@@ -172,6 +206,13 @@ export function loadConfig(): AppConfig {
     computerUseBlockedHotkeys,
     computerUseAuditLog: envBool("COMPUTER_USE_AUDIT_LOG", true),
     computerUseAuditTypeText: envBool("COMPUTER_USE_AUDIT_TYPE_TEXT", false),
+    computerUseDenyWindows: parseLowerList(process.env.COMPUTER_USE_DENY_WINDOWS),
+    computerUseAllowWindows: parseLowerList(process.env.COMPUTER_USE_ALLOW_WINDOWS),
+    computerUseGuardCapture: envBool("COMPUTER_USE_GUARD_CAPTURE", false),
+    computerUseAllowedApps,
+    computerUseAllowOpenUrl: envBool("COMPUTER_USE_ALLOW_OPEN_URL", false),
+    computerUseAllowedUrlSchemes,
+    computerUseAllowedUrlHosts,
   };
 }
 
