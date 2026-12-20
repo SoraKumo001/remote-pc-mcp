@@ -38,6 +38,7 @@ export interface AppConfig {
   // Feature flags
   enableComputerUse: boolean;
   computerUseReadOnly: boolean;
+  enableDevTools: boolean;
   enableDesktopCommander: boolean;
   desktopCommanderCmd: string;
   desktopCommanderArgs: string[];
@@ -183,12 +184,13 @@ export function loadConfig(): AppConfig {
     dcrWindow: envInt("MCP_DCR_WINDOW", 3600),
     dcrMaxPerWindow: envInt("MCP_DCR_MAX_PER_WINDOW", 30),
     dcrMaxClients: envInt("MCP_DCR_MAX_CLIENTS", 200),
-    maxBodyBytes: 4 * 1024 * 1024,
+    maxBodyBytes: envInt("MCP_MAX_BODY_BYTES", 16 * 1024 * 1024),
     maxRedirectUris: 10,
     maxRedirectUriLen: 2048,
 
     enableComputerUse: envBool("ENABLE_COMPUTER_USE", true),
     computerUseReadOnly: envBool("COMPUTER_USE_READ_ONLY", false),
+    enableDevTools: envBool("ENABLE_DEV_TOOLS", true),
     enableDesktopCommander: envBool("ENABLE_DESKTOP_COMMANDER", true),
     desktopCommanderCmd: process.env.DESKTOP_COMMANDER_CMD?.trim() || "npx",
     desktopCommanderArgs: dcArgsRaw

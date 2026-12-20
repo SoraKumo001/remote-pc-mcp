@@ -9,6 +9,7 @@ import type { AppConfig } from "../config.js";
 import { CoordinateMapper } from "../computer/coords.js";
 import type { ComputerDriver } from "../computer/driver.js";
 import { registerComputerTools } from "../computer/tools.js";
+import { registerDevTools } from "../dev/tools.js";
 import type { AuditLogger } from "../safety/audit.js";
 import type { KillSwitch } from "../safety/killSwitch.js";
 import type { DesktopCommanderBridge } from "./desktopBridge.js";
@@ -119,6 +120,17 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
       config: deps.config,
       driver: deps.driver,
       coords: deps.coords,
+      killSwitch: deps.killSwitch,
+      audit: deps.audit,
+      actor: deps.actor,
+      sessionId: deps.sessionId,
+      scopes: deps.scopes,
+    });
+  }
+
+  if (deps.config.enableDevTools) {
+    registerDevTools(server, {
+      config: deps.config,
       killSwitch: deps.killSwitch,
       audit: deps.audit,
       actor: deps.actor,

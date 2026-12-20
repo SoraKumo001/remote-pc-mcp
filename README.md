@@ -99,6 +99,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-tasks.ps1 -PublicHost
 
 > **重要**: 画面キャプチャと `SendInput` を動作させるため、タスクは必ず対話ログオン（`Interactive`）で登録されます。Session 0（サービス実行）では動作しません。
 
+常駐を再起動する場合（ビルド込みは `-Build` を付与）:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\restart-task.ps1
+# または
+npm run restart
+```
+
 常駐を解除する場合:
 
 ```powershell
@@ -181,6 +189,18 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `ui_set_value` | `mcp:write` | UI Automation の `ValuePattern` で入力欄に直接値を設定（監査ログでは本文マスク） |
 | `app_launch` | `mcp:write` | `COMPUTER_USE_ALLOWED_APPS` に許可登録したアプリを起動 |
 | `open_url` | `mcp:write` | 許可スキーム・ホスト検証済み URL を既定ブラウザで開く |
+
+## 提供ツール（開発・ファイル操作 / `ENABLE_DEV_TOOLS=true`）
+
+| ツール | スコープ | 説明 |
+|---|---|---|
+| `file_read_binary` | `mcp:read` | 画像（PNG/JPEG/WebP/GIF/BMP は MCP 画像ブロック返却可）やバイナリファイルを直接読み取り |
+| `file_write_binary` | `mcp:write` | Base64 / Data URI の画像・バイナリデータを指定パスへ直接書き出し |
+| `exec_command` | `mcp:write` | `cwd` / `env` / `timeoutMs` 指定でシェルをワンショット実行し、`stdout` / `stderr` / `exitCode` を構造化返却 |
+| `file_write_text` | `mcp:write` | エンコーディング（`utf8` / `utf8-bom` / `utf16le`）と改行コード（`preserve` / `lf` / `crlf`）を明示してテキスト書き込み |
+| `file_multi_edit` | `mcp:write` | 1 ファイル内の複数箇所をアトミックに一括置換（BOM・CRLF/LF 保持、`dryRun` 対応） |
+| `file_apply_patch` | `mcp:write` | Unified Diff を `git apply --check` で事前検証してから複数ファイルへ一括適用 |
+| `file_delete` | `mcp:write` | ファイル・ディレクトリを削除（ルートおよびホームディレクトリ削除をブロック） |
 
 ---
 
