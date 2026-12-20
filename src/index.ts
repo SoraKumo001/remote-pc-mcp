@@ -3,6 +3,7 @@ import http from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { LocalAdminService } from "./admin/routes.js";
+import { ICON_ICO, ICON_PNG_64, ICON_SVG_BUF } from "./assets/icon.js";
 import { OAuthService, readRequestBody, sendJson, BodyReadError } from "./auth/routes.js";
 import { ensureSecrets } from "./auth/secrets.js";
 import { OAuthStore } from "./auth/store.js";
@@ -222,6 +223,35 @@ export async function createApp(
         res.writeHead(200, {
           "Content-Type": "text/plain",
           "Content-Length": String(body.length),
+        });
+        if ((req.method ?? "GET").toUpperCase() !== "HEAD") {
+          res.end(body);
+        } else {
+          res.end();
+        }
+        return;
+      }
+
+      if (
+        url.pathname === "/favicon.ico" ||
+        url.pathname === "/favicon.png" ||
+        url.pathname === "/favicon.svg" ||
+        url.pathname === "/icon.png" ||
+        url.pathname === "/icon.svg" ||
+        url.pathname === "/apple-touch-icon.png"
+      ) {
+        const isSvg = url.pathname.endsWith(".svg");
+        const isIco = url.pathname.endsWith(".ico");
+        const body = isSvg ? ICON_SVG_BUF : isIco ? ICON_ICO : ICON_PNG_64;
+        const contentType = isSvg
+          ? "image/svg+xml"
+          : isIco
+            ? "image/x-icon"
+            : "image/png";
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Content-Length": String(body.length),
+          "Cache-Control": "public, max-age=86400",
         });
         if ((req.method ?? "GET").toUpperCase() !== "HEAD") {
           res.end(body);

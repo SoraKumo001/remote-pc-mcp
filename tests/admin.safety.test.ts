@@ -145,6 +145,20 @@ describe("Local Admin, Window Guard, and Allowlisted Launchers", () => {
       fs.rmSync(confDir, { recursive: true, force: true });
     });
 
+    // Public icon/favicon endpoints return valid image responses
+    const icoRes = await fetch(`${base}/favicon.ico`);
+    expect(icoRes.status).toBe(200);
+    expect(icoRes.headers.get("content-type")).toBe("image/x-icon");
+    const pngRes = await fetch(`${base}/icon.png`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("content-type")).toBe("image/png");
+    const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+    expect(pngBytes[0]).toBe(137);
+    expect(pngBytes[1]).toBe(80);
+    const svgRes = await fetch(`${base}/icon.svg`);
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("content-type")).toBe("image/svg+xml");
+
     // Reject proxied (Tailscale/Funnel-like) headers
     const proxied = await fetch(`${base}/_admin/api/status`, {
       headers: {

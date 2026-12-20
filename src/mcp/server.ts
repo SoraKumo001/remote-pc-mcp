@@ -39,7 +39,21 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
   const server = new McpServer(
     {
       name: "remote-pc-mcp",
+      title: "Remote PC MCP",
       version: "0.1.0",
+      description: "Control and inspect a Windows PC screen, UI Automation, OCR, clipboard, and windows.",
+      icons: [
+        {
+          src: `${deps.config.publicBase}/icon.png`,
+          mimeType: "image/png",
+          sizes: ["64x64"],
+        },
+        {
+          src: `${deps.config.publicBase}/icon.svg`,
+          mimeType: "image/svg+xml",
+          sizes: ["any"],
+        },
+      ],
     },
     {
       capabilities: {
