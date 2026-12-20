@@ -4,8 +4,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "../config.js";
 
 /**
- * Optional stdio MCP client bridge to @wonderwhy-er/desktop-commander.
- * Disabled by default (ENABLE_DESKTOP_COMMANDER=false) to reduce prompt-injection blast radius.
+ * Stdio MCP client bridge to @wonderwhy-er/desktop-commander.
+ * Enabled by default (set ENABLE_DESKTOP_COMMANDER=false to disable).
  */
 export class DesktopCommanderBridge {
   private client: Client | null = null;

@@ -6,7 +6,7 @@ param(
     [string]$PublicHost,
     [int]$Port = 8020,
     [string]$ConfDir = (Join-Path $env:USERPROFILE ".config\remote-pc-mcp"),
-    [switch]$EnableDesktopCommander,
+    [switch]$DisableDesktopCommander,
     [switch]$ReadOnly
 )
 
@@ -35,7 +35,7 @@ New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 & icacls $ConfDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)F" | Out-Null
 
-$dcFlag = if ($EnableDesktopCommander) { "true" } else { "false" }
+$dcFlag = if ($DisableDesktopCommander) { "false" } else { "true" }
 $roFlag = if ($ReadOnly) { "true" } else { "false" }
 
 $cmdLines = @(

@@ -23,6 +23,7 @@ async function startTestServer(confDir: string): Promise<{ app: AppInstance; bas
   cfg.publicBase = "https://test.ts.net";
   cfg.resourceUrl = "https://test.ts.net/mcp";
   cfg.enableComputerUse = false;
+  cfg.enableDesktopCommander = false;
 
   const app = await createApp(cfg, null);
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", () => resolve()));

@@ -189,7 +189,7 @@ export function loadConfig(): AppConfig {
 
     enableComputerUse: envBool("ENABLE_COMPUTER_USE", true),
     computerUseReadOnly: envBool("COMPUTER_USE_READ_ONLY", false),
-    enableDesktopCommander: envBool("ENABLE_DESKTOP_COMMANDER", false),
+    enableDesktopCommander: envBool("ENABLE_DESKTOP_COMMANDER", true),
     desktopCommanderCmd: process.env.DESKTOP_COMMANDER_CMD?.trim() || "npx",
     desktopCommanderArgs: dcArgsRaw
       .split(",")

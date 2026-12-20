@@ -34,6 +34,58 @@ interface InternalHandlerHost {
   _requestHandlers?: Map<string, RawRequestHandler>;
 }
 
+const MAX_BRIDGE_DESCRIPTION_LEN = 500;
+
+function sanitizeSchema(node: unknown): unknown {
+  if (!node || typeof node !== "object" || Array.isArray(node)) {
+    return node;
+  }
+  const src = node as Record<string, unknown>;
+
+  if (Array.isArray(src.anyOf)) {
+    const nonNull = src.anyOf.filter(
+      (item) => !(item && typeof item === "object" && (item as Record<string, unknown>).type === "null"),
+    );
+    if (nonNull.length === 1) {
+      return sanitizeSchema(nonNull[0]);
+    }
+    // Simplify multi-type unions (rejected by strict MCP clients like Gemini).
+    const desc = typeof src.description === "string" ? src.description : undefined;
+    const out: Record<string, unknown> = { type: "string" };
+    if (desc) out.description = desc;
+    return out;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === "$schema" || k === "additionalProperties") continue;
+    if (k === "const") {
+      out.enum = [v];
+      continue;
+    }
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      const props: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        props[pk] = sanitizeSchema(pv);
+      }
+      out.properties = props;
+      continue;
+    }
+    if (k === "items") {
+      out.items = sanitizeSchema(v);
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function trimDescription(desc: string | undefined): string {
+  const full = `[Desktop Commander] ${desc ?? ""}`.trim();
+  if (full.length <= MAX_BRIDGE_DESCRIPTION_LEN) return full;
+  return `${full.slice(0, MAX_BRIDGE_DESCRIPTION_LEN - 3).trimEnd()}...`;
+}
+
 export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
   const scopeSet = new Set(deps.scopes ?? deps.config.scopes);
   const server = new McpServer(
@@ -92,9 +144,9 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
           )) as { tools?: Tool[] })
         : { tools: [] };
       const bridgeTools: Tool[] = bridge.getTools().map((t) => ({
-        ...t,
         name: `${prefix}${t.name}`,
-        description: `[Desktop Commander] ${t.description ?? ""}`.trim(),
+        description: trimDescription(t.description),
+        inputSchema: sanitizeSchema(t.inputSchema) as Tool["inputSchema"],
       }));
       return {
         tools: [...(base.tools ?? []), ...bridgeTools],

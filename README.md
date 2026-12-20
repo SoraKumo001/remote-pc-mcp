@@ -21,7 +21,7 @@ Tailscale Funnel 経由で安全に HTTPS 公開でき、Gemini などの MCP �
   - パスワード入力欄の値を読み取らない保護、ホットキー押下キーの確実な解放（`try/finally`）
   - 画面ロック / 非対話セッション（Session 0）検出
   - Failsafe（カーソル画面左上）・`STOP` ファイル・危険ホットキーブロック・監査ログ（`audit.jsonl`、本文マスク＆ローテーション対応）
-- **Desktop Commander 任意統合**（既定 OFF：`ENABLE_DESKTOP_COMMANDER=true` で `dc_*` ツールとして合成、`KillSwitch` / Read-Only / スコープ / 監査ログの保護対象）
+- **Desktop Commander 統合**（既定 ON：`dc_*` ツールとしてファイル読み書き・シェル実行を提供。`ENABLE_DESKTOP_COMMANDER=false` で無効化可、`KillSwitch` / Read-Only / スコープ / 監査ログの保護対象）
 
 ---
 
@@ -95,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-tasks.ps1 -PublicHost
 - `-Port 8020` — 待ち受けポート（既定: `8020`）
 - `-ConfDir <パス>` — 設定・シークレット保存先（既定: `%USERPROFILE%\.config\remote-pc-mcp`）
 - `-ReadOnly` — 画面確認・読み取りのみ許可（操作系ツールを無効化）
-- `-EnableDesktopCommander` — Desktop Commander (`dc_*`) を有効化
+- `-DisableDesktopCommander` — Desktop Commander (`dc_*`) を無効化（既定は有効）
 
 > **重要**: 画面キャプチャと `SendInput` を動作させるため、タスクは必ず対話ログオン（`Interactive`）で登録されます。Session 0（サービス実行）では動作しません。
 

@@ -179,6 +179,7 @@ describe("Computer Use MCP tools", () => {
     cfg.listenHost = "127.0.0.1";
     cfg.listenPort = 0;
     cfg.enableComputerUse = true;
+    cfg.enableDesktopCommander = false;
     cfg.computerUseAuditLog = true;
     cfg.computerUseAuditTypeText = false;
 
