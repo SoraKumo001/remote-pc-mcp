@@ -11,6 +11,12 @@ import type {
   MouseDragOptions,
   MouseScrollOptions,
   ScreenInfo,
+  ScreenOcrOptions,
+  ScreenOcrResult,
+  UiClickOptions,
+  UiElementInfo,
+  UiTreeOptions,
+  UiTreeResult,
   WindowInfo,
 } from "../../driver.js";
 
@@ -261,5 +267,17 @@ export class WindowsComputerDriver implements ComputerDriver {
 
   async writeClipboard(text: string): Promise<void> {
     await this.call("clipboard_write", { text });
+  }
+
+  async getUiTree(opts: UiTreeOptions): Promise<UiTreeResult> {
+    return this.call<UiTreeResult>("ui_tree", opts as Record<string, unknown>, 20000);
+  }
+
+  async clickUiElement(opts: UiClickOptions): Promise<UiElementInfo> {
+    return this.call<UiElementInfo>("ui_click", opts as Record<string, unknown>, 15000);
+  }
+
+  async ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult> {
+    return this.call<ScreenOcrResult>("screen_ocr", opts as Record<string, unknown>, 30000);
   }
 }

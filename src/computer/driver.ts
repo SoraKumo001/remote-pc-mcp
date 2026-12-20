@@ -73,6 +73,74 @@ export interface WindowInfo {
   active: boolean;
 }
 
+export interface UiElementInfo {
+  id: number;
+  depth: number;
+  type: string;
+  name: string;
+  automationId: string;
+  enabled: boolean;
+  offscreen: boolean;
+  bounds?: Rect;
+  center?: { x: number; y: number };
+  value?: string;
+  method?: string;
+}
+
+export interface UiTreeOptions {
+  hwnd?: string;
+  focusDocument?: boolean;
+  maxElements?: number;
+  maxDepth?: number;
+  includeOffscreen?: boolean;
+  interactiveOnly?: boolean;
+  nameContains?: string;
+  controlType?: string;
+}
+
+export interface UiTreeResult {
+  windowTitle: string;
+  hwnd: string;
+  focusedOnDocument?: boolean;
+  count: number;
+  truncated: boolean;
+  elements: UiElementInfo[];
+}
+
+export interface ScreenOcrOptions {
+  hwnd?: string;
+  activeWindowOnly?: boolean;
+  monitorIndex?: number;
+  region?: Rect;
+  language?: string;
+  maxLines?: number;
+  maxWidth?: number;
+  textContains?: string;
+}
+
+export interface ScreenOcrLine {
+  text: string;
+  bounds: Rect;
+  center: { x: number; y: number };
+}
+
+export interface ScreenOcrResult {
+  target: string;
+  language: string;
+  originalBounds: Rect;
+  count: number;
+  truncated: boolean;
+  lines: ScreenOcrLine[];
+}
+
+export interface UiClickOptions {
+  hwnd?: string;
+  nameContains?: string;
+  automationId?: string;
+  controlType?: string;
+  method?: "auto" | "invoke" | "mouse";
+}
+
 export interface ComputerDriver {
   readonly name: string;
   init?(): Promise<void>;
@@ -89,4 +157,7 @@ export interface ComputerDriver {
   focusWindow(target: { hwnd?: string; titleContains?: string }): Promise<WindowInfo>;
   readClipboard(): Promise<string>;
   writeClipboard(text: string): Promise<void>;
+  getUiTree(opts: UiTreeOptions): Promise<UiTreeResult>;
+  clickUiElement(opts: UiClickOptions): Promise<UiElementInfo>;
+  ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult>;
 }

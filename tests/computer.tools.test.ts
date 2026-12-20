@@ -62,6 +62,50 @@ function createMockDriver(): ComputerDriver {
     })),
     readClipboard: vi.fn(async () => "hello clipboard"),
     writeClipboard: vi.fn(async () => {}),
+    getUiTree: vi.fn(async () => ({
+      windowTitle: "Notepad",
+      hwnd: "0x1234",
+      count: 1,
+      truncated: false,
+      elements: [
+        {
+          id: 1,
+          depth: 2,
+          type: "Button",
+          name: "Save",
+          automationId: "btnSave",
+          enabled: true,
+          offscreen: false,
+          bounds: { x: 100, y: 100, width: 80, height: 30 },
+          center: { x: 140, y: 115 },
+        },
+      ],
+    })),
+    clickUiElement: vi.fn(async () => ({
+      id: 1,
+      depth: 0,
+      type: "Button",
+      name: "Save",
+      automationId: "btnSave",
+      enabled: true,
+      offscreen: false,
+      center: { x: 140, y: 115 },
+      method: "invoke",
+    })),
+    ocrScreen: vi.fn(async () => ({
+      target: "window:0x1234",
+      language: "ja",
+      originalBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      count: 1,
+      truncated: false,
+      lines: [
+        {
+          text: "送信",
+          bounds: { x: 100, y: 200, width: 60, height: 28 },
+          center: { x: 130, y: 214 },
+        },
+      ],
+    })),
   };
 }
 
@@ -151,5 +195,20 @@ describe("Computer Use MCP tools", () => {
     const auditText = fs.readFileSync(path.join(confDir, "audit.jsonl"), "utf8");
     expect(auditText).not.toContain("秘密パスワード");
     expect(auditText).toContain("<redacted length=7>");
+
+    // UI Automation tools work (text-only fallback for image-less clients)
+    const uiRes = await client.callTool({ name: "ui_tree", arguments: { interactiveOnly: true } });
+    const uiText = (uiRes.content as Array<{ text: string }>)[0]!.text;
+    expect(uiText).toContain("btnSave");
+
+    await client.callTool({
+      name: "ui_click",
+      arguments: { nameContains: "Save", controlType: "Button" },
+    });
+    expect(driver.clickUiElement).toHaveBeenCalledWith({
+      nameContains: "Save",
+      controlType: "Button",
+      method: "auto",
+    });
   });
 });

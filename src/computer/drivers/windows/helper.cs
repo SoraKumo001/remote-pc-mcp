@@ -11,7 +11,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Forms;
+using Windows.Globalization;
+using Windows.Graphics.Imaging;
+using Windows.Media.Ocr;
+using Windows.Storage.Streams;
 
 internal static class Win32Helper
 {
@@ -496,7 +502,7 @@ internal static class Program
         using (var bmp = new Bitmap(srcW, srcH, PixelFormat.Format32bppRgb))
         using (var gfx = Graphics.FromImage(bmp))
         {
-            gfx.CopyFromScreen(srcX, srcY, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+            gfx.CopyFromScreen(srcX, srcY, 0, 0, new System.Drawing.Size(srcW, srcH), CopyPixelOperation.SourceCopy);
             Bitmap finalBmp = bmp;
             Bitmap resized = null;
             int outW = srcW;
@@ -557,6 +563,547 @@ internal static class Program
                 if (resized != null) resized.Dispose();
             }
         }
+    }
+
+    private static AutomationElement ResolveRootElement(Dictionary<string, object> p)
+    {
+        string hwndArg = GetStr(p, "hwnd", "");
+        if (!string.IsNullOrEmpty(hwndArg))
+        {
+            long hwndVal = Convert.ToInt64(hwndArg, 16);
+            return AutomationElement.FromHandle(new IntPtr(hwndVal));
+        }
+        IntPtr fg = Win32Helper.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return AutomationElement.RootElement;
+        return AutomationElement.FromHandle(fg);
+    }
+
+    private static string ShortControlType(ControlType ct)
+    {
+        if (ct == null) return "Unknown";
+        string prog = ct.ProgrammaticName ?? "";
+        int dot = prog.LastIndexOf('.');
+        return dot >= 0 ? prog.Substring(dot + 1) : prog;
+    }
+
+    private static bool IsInteractiveType(string ct)
+    {
+        switch (ct)
+        {
+            case "Button":
+            case "Edit":
+            case "Hyperlink":
+            case "MenuItem":
+            case "TabItem":
+            case "CheckBox":
+            case "RadioButton":
+            case "ComboBox":
+            case "ListItem":
+            case "TreeItem":
+            case "DataItem":
+            case "SplitButton":
+            case "Document":
+            case "Slider":
+            case "Spinner":
+            case "ToolBar":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static string TryGetElementValue(AutomationElement el)
+    {
+        object patObj;
+        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+        {
+            var vp = patObj as ValuePattern;
+            if (vp != null)
+            {
+                string v = vp.Current.Value ?? "";
+                if (v.Length > 200) v = v.Substring(0, 200);
+                return v;
+            }
+        }
+        return "";
+    }
+
+    private static Dictionary<string, object> ElementToDict(AutomationElement el, int index, int depth)
+    {
+        var cur = el.Current;
+        string ct = ShortControlType(cur.ControlType);
+        Rect r = cur.BoundingRectangle;
+        bool hasRect = !r.IsEmpty && !double.IsInfinity(r.X) && !double.IsInfinity(r.Y) && r.Width > 0 && r.Height > 0;
+        int rx = hasRect ? (int)Math.Round(r.X) : 0;
+        int ry = hasRect ? (int)Math.Round(r.Y) : 0;
+        int rw = hasRect ? (int)Math.Round(r.Width) : 0;
+        int rh = hasRect ? (int)Math.Round(r.Height) : 0;
+
+        string name = (cur.Name ?? "").Trim();
+        if (name.Length > 160) name = name.Substring(0, 160);
+
+        var d = new Dictionary<string, object>
+        {
+            { "id", index },
+            { "depth", depth },
+            { "type", ct },
+            { "name", name },
+            { "automationId", cur.AutomationId ?? "" },
+            { "enabled", cur.IsEnabled },
+            { "offscreen", cur.IsOffscreen }
+        };
+        if (hasRect)
+        {
+            d["bounds"] = new Dictionary<string, object> { { "x", rx }, { "y", ry }, { "width", rw }, { "height", rh } };
+            d["center"] = new Dictionary<string, object> { { "x", rx + rw / 2 }, { "y", ry + rh / 2 } };
+        }
+        if (ct == "Edit" || ct == "ComboBox" || ct == "Document")
+        {
+            string val = TryGetElementValue(el);
+            if (!string.IsNullOrEmpty(val)) d["value"] = val;
+        }
+        return d;
+    }
+
+    private static bool GetBool(Dictionary<string, object> d, string key, bool fallback)
+    {
+        if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+        return Convert.ToBoolean(d[key]);
+    }
+
+    private static AutomationElement FindDocumentElement(AutomationElement root)
+    {
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<KeyValuePair<AutomationElement, int>>();
+        queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+        int visited = 0;
+
+        while (queue.Count > 0 && visited < 800)
+        {
+            var item = queue.Dequeue();
+            var el = item.Key;
+            int depth = item.Value;
+            visited++;
+
+            if (depth > 0)
+            {
+                try
+                {
+                    if (el.Current.ControlType == ControlType.Document && !el.Current.IsOffscreen)
+                    {
+                        return el;
+                    }
+                }
+                catch { continue; }
+            }
+
+            if (depth < 14)
+            {
+                try
+                {
+                    AutomationElement child = walker.GetFirstChild(el);
+                    while (child != null)
+                    {
+                        queue.Enqueue(new KeyValuePair<AutomationElement, int>(child, depth + 1));
+                        child = walker.GetNextSibling(child);
+                    }
+                }
+                catch { }
+            }
+        }
+        return null;
+    }
+
+    private static Dictionary<string, object> GetUiTree(Dictionary<string, object> p)
+    {
+        var windowRoot = ResolveRootElement(p);
+        bool focusDocument = GetBool(p, "focusDocument", false);
+        var root = windowRoot;
+        bool focusedOnDocument = false;
+
+        if (focusDocument)
+        {
+            var doc = FindDocumentElement(windowRoot);
+            if (doc != null)
+            {
+                root = doc;
+                focusedOnDocument = true;
+            }
+        }
+
+        int maxElements = Math.Max(1, Math.Min(800, GetInt(p, "maxElements", 150)));
+        int maxDepth = Math.Max(1, Math.Min(35, GetInt(p, "maxDepth", 12)));
+        bool includeOffscreen = GetBool(p, "includeOffscreen", false);
+        bool interactiveOnly = GetBool(p, "interactiveOnly", false);
+        string nameFilter = GetStr(p, "nameContains", "").Trim().ToLowerInvariant();
+        string typeFilter = GetStr(p, "controlType", "").Trim().ToLowerInvariant();
+
+        var results = new List<object>();
+        var queue = new Queue<KeyValuePair<AutomationElement, int>>();
+        queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+        var walker = TreeWalker.ControlViewWalker;
+        bool truncated = false;
+
+        while (queue.Count > 0)
+        {
+            var item = queue.Dequeue();
+            var el = item.Key;
+            int depth = item.Value;
+
+            if (depth > 0)
+            {
+                try
+                {
+                    var cur = el.Current;
+                    if (!includeOffscreen && cur.IsOffscreen) continue;
+
+                    string ct = ShortControlType(cur.ControlType);
+                    string name = (cur.Name ?? "").Trim();
+                    string autoId = cur.AutomationId ?? "";
+                    bool match = true;
+
+                    if (interactiveOnly && !IsInteractiveType(ct)) match = false;
+                    if (!string.IsNullOrEmpty(typeFilter) && ct.ToLowerInvariant() != typeFilter) match = false;
+                    if (!string.IsNullOrEmpty(nameFilter) && name.ToLowerInvariant().IndexOf(nameFilter) < 0) match = false;
+                    if (string.IsNullOrEmpty(nameFilter) && string.IsNullOrEmpty(typeFilter) && !interactiveOnly)
+                    {
+                        // Skip completely empty unnamed structural containers to save tokens.
+                        if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(autoId) && !IsInteractiveType(ct))
+                            match = false;
+                    }
+
+                    if (match)
+                    {
+                        results.Add(ElementToDict(el, results.Count + 1, depth));
+                        if (results.Count >= maxElements)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+                catch { continue; }
+            }
+
+            if (depth < maxDepth)
+            {
+                try
+                {
+                    AutomationElement child = walker.GetFirstChild(el);
+                    while (child != null)
+                    {
+                        queue.Enqueue(new KeyValuePair<AutomationElement, int>(child, depth + 1));
+                        child = walker.GetNextSibling(child);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        string rootTitle = "";
+        string rootHwnd = "";
+        try { rootTitle = root.Current.Name ?? ""; } catch { }
+        try { rootHwnd = "0x" + new IntPtr(windowRoot.Current.NativeWindowHandle).ToInt64().ToString("X"); } catch { }
+
+        return new Dictionary<string, object>
+        {
+            { "windowTitle", rootTitle },
+            { "hwnd", rootHwnd },
+            { "focusedOnDocument", focusedOnDocument },
+            { "count", results.Count },
+            { "truncated", truncated },
+            { "elements", results }
+        };
+    }
+
+    private static T AwaitWinRt<T>(Windows.Foundation.IAsyncOperation<T> op)
+    {
+        using (var done = new ManualResetEventSlim(false))
+        {
+            op.Completed = (info, status) => done.Set();
+            if (op.Status == Windows.Foundation.AsyncStatus.Started)
+            {
+                done.Wait();
+            }
+            if (op.Status == Windows.Foundation.AsyncStatus.Error)
+            {
+                throw op.ErrorCode ?? new InvalidOperationException("WinRT async operation failed");
+            }
+            return op.GetResults();
+        }
+    }
+
+    private static Dictionary<string, object> RunScreenOcr(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var screens = Screen.AllScreens;
+        int srcX, srcY, srcW, srcH;
+        string targetDesc = "virtual_desktop";
+
+        if (p != null && p.ContainsKey("region") && p["region"] is Dictionary<string, object>)
+        {
+            var r = (Dictionary<string, object>)p["region"];
+            srcX = GetInt(r, "x", 0);
+            srcY = GetInt(r, "y", 0);
+            srcW = GetInt(r, "width", 0);
+            srcH = GetInt(r, "height", 0);
+            targetDesc = "region";
+        }
+        else if (GetBool(p, "activeWindowOnly", false) || !string.IsNullOrEmpty(GetStr(p, "hwnd", "")))
+        {
+            IntPtr hWnd;
+            string hwndArg = GetStr(p, "hwnd", "");
+            if (!string.IsNullOrEmpty(hwndArg))
+                hWnd = new IntPtr(Convert.ToInt64(hwndArg, 16));
+            else
+                hWnd = Win32Helper.GetForegroundWindow();
+            Win32Helper.RECT wr;
+            if (hWnd == IntPtr.Zero || !Win32Helper.GetWindowRect(hWnd, out wr))
+                throw new InvalidOperationException("Target window bounds unavailable");
+            srcX = wr.Left;
+            srcY = wr.Top;
+            srcW = wr.Right - wr.Left;
+            srcH = wr.Bottom - wr.Top;
+            targetDesc = "window:0x" + hWnd.ToInt64().ToString("X");
+        }
+        else if (p != null && p.ContainsKey("monitorIndex") && p["monitorIndex"] != null)
+        {
+            int idx = GetInt(p, "monitorIndex", 0);
+            if (idx < 0 || idx >= screens.Length)
+                throw new ArgumentOutOfRangeException("monitorIndex");
+            var b = screens[idx].Bounds;
+            srcX = b.X; srcY = b.Y; srcW = b.Width; srcH = b.Height;
+            targetDesc = "monitor:" + idx;
+        }
+        else
+        {
+            srcX = Win32Helper.GetSystemMetrics(Win32Helper.SM_XVIRTUALSCREEN);
+            srcY = Win32Helper.GetSystemMetrics(Win32Helper.SM_YVIRTUALSCREEN);
+            srcW = Win32Helper.GetSystemMetrics(Win32Helper.SM_CXVIRTUALSCREEN);
+            srcH = Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN);
+        }
+
+        if (srcW <= 0 || srcH <= 0)
+            throw new InvalidOperationException("Invalid OCR bounds: " + srcW + "x" + srcH);
+
+        string langTag = GetStr(p, "language", "").Trim();
+        OcrEngine engine = null;
+        if (!string.IsNullOrEmpty(langTag))
+        {
+            var lang = new Language(langTag);
+            engine = OcrEngine.TryCreateFromLanguage(lang);
+        }
+        if (engine == null) engine = OcrEngine.TryCreateFromUserProfileLanguages();
+        if (engine == null) engine = OcrEngine.TryCreateFromLanguage(new Language("ja"));
+        if (engine == null) engine = OcrEngine.TryCreateFromLanguage(new Language("en-US"));
+        if (engine == null)
+            throw new InvalidOperationException("No Windows OCR language pack available.");
+
+        int maxLines = Math.Max(1, Math.Min(600, GetInt(p, "maxLines", 200)));
+        string textFilter = GetStr(p, "textContains", "").Trim().ToLowerInvariant();
+        int maxWidth = GetInt(p, "maxWidth", 0);
+
+        byte[] pngBytes;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+
+        using (var bmp = new Bitmap(srcW, srcH, PixelFormat.Format32bppRgb))
+        using (var gfx = Graphics.FromImage(bmp))
+        {
+            gfx.CopyFromScreen(srcX, srcY, 0, 0, new System.Drawing.Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+            Bitmap finalBmp = bmp;
+            Bitmap resized = null;
+            try
+            {
+                if (maxWidth > 0 && srcW > maxWidth)
+                {
+                    double ratio = maxWidth / (double)srcW;
+                    int outW = maxWidth;
+                    int outH = Math.Max(1, (int)Math.Round(srcH * ratio));
+                    resized = new Bitmap(outW, outH);
+                    using (var rg = Graphics.FromImage(resized))
+                    {
+                        rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        rg.DrawImage(bmp, 0, 0, outW, outH);
+                    }
+                    finalBmp = resized;
+                    scaleX = srcW / (double)outW;
+                    scaleY = srcH / (double)outH;
+                }
+                using (var ms = new MemoryStream())
+                {
+                    finalBmp.Save(ms, ImageFormat.Png);
+                    pngBytes = ms.ToArray();
+                }
+            }
+            finally
+            {
+                if (resized != null) resized.Dispose();
+            }
+        }
+
+        using (var ras = new InMemoryRandomAccessStream())
+        {
+            using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
+            {
+                writer.WriteBytes(pngBytes);
+                AwaitWinRt(writer.StoreAsync());
+                AwaitWinRt(writer.FlushAsync());
+                writer.DetachStream();
+            }
+            ras.Seek(0);
+            var decoder = AwaitWinRt(BitmapDecoder.CreateAsync(ras));
+            using (var softBmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync()))
+            {
+                var ocrRes = AwaitWinRt(engine.RecognizeAsync(softBmp));
+                var lines = new List<object>();
+                bool truncated = false;
+
+                foreach (var line in ocrRes.Lines)
+                {
+                    string txt = (line.Text ?? "").Trim();
+                    if (string.IsNullOrEmpty(txt)) continue;
+                    if (!string.IsNullOrEmpty(textFilter) && txt.ToLowerInvariant().IndexOf(textFilter) < 0) continue;
+
+                    double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+                    foreach (var w in line.Words)
+                    {
+                        var br = w.BoundingRect;
+                        if (br.X < minX) minX = br.X;
+                        if (br.Y < minY) minY = br.Y;
+                        if (br.X + br.Width > maxX) maxX = br.X + br.Width;
+                        if (br.Y + br.Height > maxY) maxY = br.Y + br.Height;
+                    }
+                    int bx = srcX + (int)Math.Round((minX == double.MaxValue ? 0 : minX) * scaleX);
+                    int by = srcY + (int)Math.Round((minY == double.MaxValue ? 0 : minY) * scaleY);
+                    int bw = Math.Max(0, (int)Math.Round(((maxX > minX ? maxX - minX : 0)) * scaleX));
+                    int bh = Math.Max(0, (int)Math.Round(((maxY > minY ? maxY - minY : 0)) * scaleY));
+
+                    lines.Add(new Dictionary<string, object>
+                    {
+                        { "text", txt },
+                        { "bounds", new Dictionary<string, object> { { "x", bx }, { "y", by }, { "width", bw }, { "height", bh } } },
+                        { "center", new Dictionary<string, object> { { "x", bx + bw / 2 }, { "y", by + bh / 2 } } }
+                    });
+                    if (lines.Count >= maxLines)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "target", targetDesc },
+                    { "language", engine.RecognizerLanguage.LanguageTag },
+                    { "originalBounds", new Dictionary<string, object> { { "x", srcX }, { "y", srcY }, { "width", srcW }, { "height", srcH } } },
+                    { "count", lines.Count },
+                    { "truncated", truncated },
+                    { "lines", lines }
+                };
+            }
+        }
+    }
+
+    private static Dictionary<string, object> ClickUiElement(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var root = ResolveRootElement(p);
+        string nameContains = GetStr(p, "nameContains", "").Trim().ToLowerInvariant();
+        string automationId = GetStr(p, "automationId", "").Trim();
+        string controlType = GetStr(p, "controlType", "").Trim().ToLowerInvariant();
+        string method = GetStr(p, "method", "auto").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(nameContains) && string.IsNullOrEmpty(automationId))
+            throw new InvalidOperationException("Provide nameContains or automationId");
+
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<KeyValuePair<AutomationElement, int>>();
+        queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+        AutomationElement found = null;
+        int visited = 0;
+
+        while (queue.Count > 0 && visited < 1500)
+        {
+            var item = queue.Dequeue();
+            var el = item.Key;
+            int depth = item.Value;
+            visited++;
+
+            if (depth > 0)
+            {
+                try
+                {
+                    var cur = el.Current;
+                    if (cur.IsOffscreen) continue;
+                    string ct = ShortControlType(cur.ControlType);
+                    string name = (cur.Name ?? "").Trim();
+                    string autoId = cur.AutomationId ?? "";
+
+                    bool ok = true;
+                    if (!string.IsNullOrEmpty(controlType) && ct.ToLowerInvariant() != controlType) ok = false;
+                    if (!string.IsNullOrEmpty(automationId) && !string.Equals(autoId, automationId, StringComparison.OrdinalIgnoreCase)) ok = false;
+                    if (!string.IsNullOrEmpty(nameContains) && name.ToLowerInvariant().IndexOf(nameContains) < 0) ok = false;
+
+                    if (ok)
+                    {
+                        found = el;
+                        break;
+                    }
+                }
+                catch { continue; }
+            }
+
+            if (depth < 12)
+            {
+                try
+                {
+                    AutomationElement child = walker.GetFirstChild(el);
+                    while (child != null)
+                    {
+                        queue.Enqueue(new KeyValuePair<AutomationElement, int>(child, depth + 1));
+                        child = walker.GetNextSibling(child);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        if (found == null) throw new InvalidOperationException("UI element not found");
+
+        string usedMethod = "mouse";
+        object patObj;
+        if (method == "auto" || method == "invoke")
+        {
+            if (found.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
+            {
+                ((InvokePattern)patObj).Invoke();
+                usedMethod = "invoke";
+            }
+            else if (found.TryGetCurrentPattern(TogglePattern.Pattern, out patObj))
+            {
+                ((TogglePattern)patObj).Toggle();
+                usedMethod = "toggle";
+            }
+            else if (found.TryGetCurrentPattern(SelectionItemPattern.Pattern, out patObj))
+            {
+                ((SelectionItemPattern)patObj).Select();
+                usedMethod = "select";
+            }
+        }
+
+        if (usedMethod == "mouse")
+        {
+            Rect r = found.Current.BoundingRectangle;
+            if (r.IsEmpty || r.Width <= 0 || r.Height <= 0)
+                throw new InvalidOperationException("UI element has no clickable bounding rectangle");
+            int cx = (int)Math.Round(r.X + r.Width / 2.0);
+            int cy = (int)Math.Round(r.Y + r.Height / 2.0);
+            Win32Helper.ClickMouse(cx, cy, "left", 1);
+        }
+
+        var info = ElementToDict(found, 1, 0);
+        info["method"] = usedMethod;
+        return info;
     }
 
     private static void WriteLine(object obj)
@@ -677,6 +1224,15 @@ internal static class Program
                     case "clipboard_write":
                         Clipboard.SetText(GetStr(p, "text", ""));
                         result = new Dictionary<string, object> { { "ok", true } };
+                        break;
+                    case "ui_tree":
+                        result = GetUiTree(p);
+                        break;
+                    case "ui_click":
+                        result = ClickUiElement(p);
+                        break;
+                    case "screen_ocr":
+                        result = RunScreenOcr(p);
                         break;
                     case "exit":
                         WriteLine(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "result", new Dictionary<string, object> { { "ok", true } } } });

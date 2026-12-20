@@ -346,6 +346,83 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
   );
 
   server.tool(
+    "ui_tree",
+    "Read the Windows UI Automation accessibility tree as structured text with element names, types, automationIds, and exact physical click coordinates (center). Use focusDocument=true for browsers (Chrome/Edge) to skip toolbar/tabs and inspect only web page content.",
+    {
+      hwnd: z.string().optional().describe("Target window HWND from window_list. Omit to inspect the active foreground window."),
+      focusDocument: z.boolean().default(false).describe("When true, locates the inner Document element (e.g. Chrome web page body) and walks only inside it."),
+      maxElements: z.number().int().min(1).max(800).default(150),
+      maxDepth: z.number().int().min(1).max(35).default(12),
+      interactiveOnly: z.boolean().default(false).describe("When true, return only interactive controls (Button, Edit, Link, MenuItem, TabItem, etc.)."),
+      includeOffscreen: z.boolean().default(false),
+      nameContains: z.string().optional().describe("Case-insensitive substring filter on element name."),
+      controlType: z.string().optional().describe("Filter by control type (e.g. Button, Edit, Hyperlink, MenuItem, TabItem)."),
+    },
+    async (args) =>
+      runRead("ui_tree", args as Record<string, unknown>, async () => {
+        const tree = await driver.getUiTree(args);
+        return jsonResult(tree);
+      }),
+  );
+
+  server.tool(
+    "screen_ocr",
+    "Run native Windows OCR (Windows.Media.Ocr) on the active window, a monitor, a region, or the full desktop and return recognized text lines with exact physical coordinates (bounds and center). Ideal for Canvas/images/apps where UI Automation has no elements.",
+    {
+      hwnd: z.string().optional().describe("OCR only this window's rectangle."),
+      activeWindowOnly: z.boolean().default(true).describe("When true (and no region/monitorIndex/hwnd is given), OCR only the foreground window."),
+      monitorIndex: z.number().int().min(0).optional(),
+      region: z
+        .object({
+          x: z.number().int(),
+          y: z.number().int(),
+          width: z.number().int().positive(),
+          height: z.number().int().positive(),
+        })
+        .optional(),
+      language: z.string().optional().describe("Optional BCP-47 language tag (e.g. 'ja', 'en-US'). Defaults to user profile languages."),
+      maxLines: z.number().int().min(1).max(600).default(200),
+      maxWidth: z.number().int().min(0).max(4096).default(0).describe("Optional downscale width before OCR (0 = full native resolution for best accuracy)."),
+      textContains: z.string().optional().describe("Case-insensitive substring filter on recognized lines."),
+    },
+    async (args) =>
+      runRead("screen_ocr", args as Record<string, unknown>, async () => {
+        const ocr = await driver.ocrScreen({
+          hwnd: args.hwnd,
+          activeWindowOnly:
+            args.region || args.monitorIndex !== undefined ? false : args.activeWindowOnly,
+          monitorIndex: args.monitorIndex,
+          region: args.region,
+          language: args.language,
+          maxLines: args.maxLines,
+          maxWidth: args.maxWidth,
+          textContains: args.textContains,
+        });
+        return jsonResult(ocr);
+      }),
+  );
+
+  server.tool(
+    "ui_click",
+    "Find a UI element by nameContains / automationId / controlType via Windows UI Automation and invoke or click its exact center coordinate.",
+    {
+      hwnd: z.string().optional().describe("Target window HWND. Omit for foreground window."),
+      nameContains: z.string().optional().describe("Case-insensitive substring match on element name."),
+      automationId: z.string().optional().describe("Exact AutomationId match."),
+      controlType: z.string().optional().describe("Optional control type filter (e.g. Button, MenuItem, Hyperlink)."),
+      method: z.enum(["auto", "invoke", "mouse"]).default("auto").describe("'auto' tries Invoke/Toggle/Select pattern first, then falls back to clicking center coordinates."),
+    },
+    async (args) =>
+      runAction("ui_click", args as Record<string, unknown>, async () => {
+        if (!args.nameContains && !args.automationId) {
+          throw new Error("Provide either nameContains or automationId");
+        }
+        const el = await driver.clickUiElement(args);
+        return { ok: true, element: el };
+      }),
+  );
+
+  server.tool(
     "wait",
     "Wait for a specified number of milliseconds (0..30000) to let UI settle.",
     {
