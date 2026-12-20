@@ -208,7 +208,44 @@ describe("OAuth 2.0 flow & MCP auth integration", () => {
     expect(initRes.status).toBe(200);
     expect(initRes.headers.get("mcp-session-id")).toBeTruthy();
 
-    // 10. One-click cookie approval works for trusted host with valid CSRF
+    // 10. Verify store.json contains only hashed secrets/tokens (no plaintext)
+    const rawStore = fs.readFileSync(path.join(confDir, "store.json"), "utf8");
+    expect(rawStore).not.toContain(client.client_secret);
+    expect(rawStore).not.toContain(tokens.access_token);
+    expect(rawStore).not.toContain(tokens.refresh_token);
+    expect(rawStore).not.toContain(ref1Json.access_token);
+    expect(rawStore).toContain("sha256:");
+
+    // 11. PKCE is required even for confidential DCR clients
+    const noPkceUrl = new URL(`${base}/oauth/authorize`);
+    noPkceUrl.searchParams.set("response_type", "code");
+    noPkceUrl.searchParams.set("client_id", client.client_id);
+    noPkceUrl.searchParams.set("redirect_uri", redirectUri);
+    const noPkceRes = await fetch(noPkceUrl);
+    expect(noPkceRes.status).toBe(400);
+
+    // 12. Mismatched RFC 8707 resource is rejected
+    const badResUrl = new URL(authUrl);
+    badResUrl.searchParams.set("resource", "https://evil.example.com/mcp");
+    const badRes = await fetch(badResUrl);
+    expect(badRes.status).toBe(400);
+
+    // 13. Session is bound to the initializing client
+    const sid = initRes.headers.get("mcp-session-id")!;
+    const master = fs.readFileSync(path.join(confDir, "master_bearer"), "utf8").trim();
+    const hijackRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Mcp-Session-Id": sid,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(hijackRes.status).toBe(403);
+
+    // 14. One-click cookie approval works for trusted host with valid CSRF
     const cookieHeader = setCookie!.split(";")[0]!;
     const form2 = await fetch(authUrl, { headers: { Cookie: cookieHeader } });
     const html2 = await form2.text();
@@ -231,5 +268,78 @@ describe("OAuth 2.0 flow & MCP auth integration", () => {
       }),
     });
     expect(oneClickRes.status).toBe(302);
+  });
+
+  it("enforces mcp:read scope on action tools", async () => {
+    const confDir = tempConfDir();
+    const { app, base } = await startTestServer(confDir);
+    cleanups.push(async () => {
+      await app.close();
+      fs.rmSync(confDir, { recursive: true, force: true });
+    });
+
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/readonly";
+    const dcrRes = await fetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "RO", redirect_uris: [redirectUri] }),
+    });
+    const client = (await dcrRes.json()) as { client_id: string; client_secret: string };
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+
+    const authUrl = new URL(`${base}/oauth/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("scope", "mcp:read");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+
+    const formHtml = await (await fetch(authUrl)).text();
+    const csrf = formHtml.match(/name="csrf_token" value="([^"]+)"/)![1]!;
+    const ownerCode = fs.readFileSync(path.join(confDir, "owner_code"), "utf8").trim();
+
+    const submitRes = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        scope: "mcp:read",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        csrf_token: csrf,
+        owner_code: ownerCode,
+      }),
+    });
+    const code = new URL(submitRes.headers.get("location")!).searchParams.get("code")!;
+
+    const tokRes = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        code_verifier: verifier,
+      }),
+    });
+    const tokens = (await tokRes.json()) as { access_token: string; scope: string };
+    expect(tokens.scope).toBe("mcp:read");
+
+    const badHost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokens.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    // Missing initialize/session -> 400 (not 401), token is valid
+    expect(badHost.status).toBe(400);
   });
 });

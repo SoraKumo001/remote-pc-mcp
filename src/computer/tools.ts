@@ -12,6 +12,9 @@ export interface ComputerToolsDeps {
   coords: CoordinateMapper;
   killSwitch: KillSwitch;
   audit: AuditLogger;
+  actor?: string;
+  sessionId?: string;
+  scopes?: string[];
 }
 
 const coordSpaceSchema = z
@@ -40,8 +43,14 @@ async function checkFailsafe(deps: ComputerToolsDeps): Promise<void> {
   if (!deps.config.computerUseFailsafe) return;
   try {
     const info = await deps.driver.getScreenInfo();
-    if (info.cursor.x <= 2 && info.cursor.y <= 2) {
-      deps.killSwitch.engage("failsafe corner (0,0) triggered by user cursor");
+    const vx = info.virtualBounds.x;
+    const vy = info.virtualBounds.y;
+    const atVirtualCorner =
+      Math.abs(info.cursor.x - vx) <= 2 && Math.abs(info.cursor.y - vy) <= 2;
+    const atPrimaryCorner =
+      info.cursor.x >= 0 && info.cursor.x <= 2 && info.cursor.y >= 0 && info.cursor.y <= 2;
+    if (atVirtualCorner || atPrimaryCorner) {
+      deps.killSwitch.engage("failsafe corner triggered by user cursor");
     }
   } catch {
     // Ignore cursor probe errors; killSwitch.assertAllowed() still runs below.
@@ -49,20 +58,28 @@ async function checkFailsafe(deps: ComputerToolsDeps): Promise<void> {
 }
 
 export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps): void {
-  const { config, driver, coords, killSwitch, audit } = deps;
+  const { config, driver, coords, killSwitch, audit, actor, sessionId } = deps;
+  const scopeSet = new Set(deps.scopes ?? config.scopes);
+
+  const hasScope = (required: string): boolean => scopeSet.has(required);
 
   const runRead = async <T>(
     tool: string,
     details: Record<string, unknown>,
     fn: () => Promise<T>,
   ) => {
+    if (!hasScope("mcp:read") && !hasScope("mcp:write")) {
+      const msg = "Insufficient scope: requires mcp:read";
+      audit.log({ tool, ok: false, actor, sessionId, details, error: msg });
+      return errorResult(msg);
+    }
     try {
       const result = await fn();
-      audit.log({ tool, ok: true, details });
+      audit.log({ tool, ok: true, actor, sessionId, details });
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      audit.log({ tool, ok: false, details, error: msg });
+      audit.log({ tool, ok: false, actor, sessionId, details, error: msg });
       return errorResult(msg);
     }
   };
@@ -72,20 +89,25 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
     details: Record<string, unknown>,
     fn: () => Promise<unknown>,
   ) => {
+    if (!hasScope("mcp:write")) {
+      const msg = "Insufficient scope: requires mcp:write";
+      audit.log({ tool, ok: false, actor, sessionId, details, error: msg });
+      return errorResult(msg);
+    }
     if (config.computerUseReadOnly) {
       const msg = "Computer Use is in read-only mode (COMPUTER_USE_READ_ONLY=true)";
-      audit.log({ tool, ok: false, details, error: msg });
+      audit.log({ tool, ok: false, actor, sessionId, details, error: msg });
       return errorResult(msg);
     }
     try {
       await checkFailsafe(deps);
       killSwitch.assertAllowed();
       const out = await fn();
-      audit.log({ tool, ok: true, details });
+      audit.log({ tool, ok: true, actor, sessionId, details });
       return jsonResult(out ?? { ok: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      audit.log({ tool, ok: false, details, error: msg });
+      audit.log({ tool, ok: false, actor, sessionId, details, error: msg });
       return errorResult(msg);
     }
   };
@@ -110,8 +132,8 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
         .object({
           x: z.number().int(),
           y: z.number().int(),
-          width: z.number().int().positive(),
-          height: z.number().int().positive(),
+          width: z.number().int().positive().max(8192),
+          height: z.number().int().positive().max(8192),
         })
         .optional()
         .describe("Optional region in physical virtual screen pixels."),
@@ -376,8 +398,8 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
         .object({
           x: z.number().int(),
           y: z.number().int(),
-          width: z.number().int().positive(),
-          height: z.number().int().positive(),
+          width: z.number().int().positive().max(8192),
+          height: z.number().int().positive().max(8192),
         })
         .optional(),
       language: z.string().optional().describe("Optional BCP-47 language tag (e.g. 'ja', 'en-US'). Defaults to user profile languages."),

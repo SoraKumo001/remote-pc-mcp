@@ -9,6 +9,7 @@ import {
   isRedirectTrusted,
   newId,
   parseCookies,
+  parseScopeList,
   pkceS256,
   redirectHost,
   signOwnerCookie,
@@ -18,7 +19,7 @@ import {
 } from "./crypto.js";
 import { SlidingWindowLimiter } from "./rateLimit.js";
 import { readSecretFile } from "./secrets.js";
-import { OAuthStore } from "./store.js";
+import { hashStoreKey, isHashedValue, OAuthStore } from "./store.js";
 
 export interface AuthServiceOptions {
   config: AppConfig;
@@ -149,9 +150,26 @@ export class OAuthService {
     return Date.now() / 1000 + this.config.refreshTtl;
   }
 
+  private validateScope(rawScope: string | null | undefined): { ok: true; scope: string } | { ok: false } {
+    const requested = parseScopeList(rawScope ?? "");
+    if (requested.length === 0) {
+      return { ok: true, scope: this.config.scopes.join(" ") };
+    }
+    const allowed = new Set(this.config.scopes);
+    for (const s of requested) {
+      if (!allowed.has(s)) return { ok: false };
+    }
+    return { ok: true, scope: Array.from(new Set(requested)).join(" ") };
+  }
+
+  private validResource(resource: string): boolean {
+    return !resource || resource === this.config.resourceUrl;
+  }
+
   checkBearerAuth(req: http.IncomingMessage): {
     ok: boolean;
     who?: string;
+    scopes?: string[];
     reason?: "missing" | "invalid";
   } {
     const token = extractBearer(req.headers.authorization);
@@ -159,16 +177,21 @@ export class OAuthService {
 
     const master = readSecretFile(this.config.masterBearerFile);
     if (master && ctEq(token, master)) {
-      return { ok: true, who: "master" };
+      return { ok: true, who: "master", scopes: [...this.config.scopes] };
     }
 
     const data = this.store.load();
-    const rec = data.access[token];
+    const rec = data.access[hashStoreKey(token)] ?? data.access[token];
     if (!rec) return { ok: false, reason: "invalid" };
     if (rec.exp && rec.exp <= Date.now() / 1000) {
       return { ok: false, reason: "invalid" };
     }
-    return { ok: true, who: rec.client_id };
+    const scopes = parseScopeList(rec.scope);
+    return {
+      ok: true,
+      who: rec.client_id,
+      scopes: scopes.length > 0 ? scopes : [...this.config.scopes],
+    };
   }
 
   sendUnauthorized(req: http.IncomingMessage, res: http.ServerResponse, reason: "missing" | "invalid"): void {
@@ -412,7 +435,7 @@ export class OAuthService {
     }
 
     data.clients[clientId] = {
-      secret: clientSecret,
+      secret: hashStoreKey(clientSecret),
       redirect_uris: redirectUris as string[],
       name: String(body.client_name ?? "").slice(0, 120),
       created: Math.floor(Date.now() / 1000),
@@ -463,11 +486,23 @@ export class OAuthService {
       sendJson(res, 400, { error: "invalid_redirect_uri" });
       return;
     }
-    if (!cli.secret?.trim() && (!challenge || method !== "S256")) {
+    if (!challenge || method !== "S256") {
       sendJson(res, 400, {
         error: "invalid_request",
-        error_description: "PKCE (S256) is required for public clients",
+        error_description: "PKCE (S256) is required",
       });
+      return;
+    }
+    if (!this.validResource(resource)) {
+      sendJson(res, 400, {
+        error: "invalid_target",
+        error_description: "resource does not match server resource URL",
+      });
+      return;
+    }
+    const scopeCheck = this.validateScope(scope);
+    if (!scopeCheck.ok) {
+      sendJson(res, 400, { error: "invalid_scope" });
       return;
     }
 
@@ -491,7 +526,7 @@ export class OAuthService {
       hasValidCookie: Boolean(cookie),
       csrfToken,
       state,
-      scope,
+      scope: scopeCheck.scope,
       codeChallenge: challenge,
       codeChallengeMethod: method,
       resource,
@@ -588,28 +623,33 @@ export class OAuthService {
       sendJson(res, 400, { error: "invalid_request" });
       return;
     }
-    if (challenge && method !== "S256") {
+    if (!challenge || method !== "S256") {
       sendJson(res, 400, {
         error: "invalid_request",
-        error_description: "only S256 PKCE is supported",
+        error_description: "PKCE (S256) is required",
       });
       return;
     }
-    if (!cli.secret?.trim() && !challenge) {
+    if (!this.validResource(resource)) {
       sendJson(res, 400, {
-        error: "invalid_request",
-        error_description: "PKCE (S256) is required for public clients",
+        error: "invalid_target",
+        error_description: "resource does not match server resource URL",
       });
+      return;
+    }
+    const scopeCheck = this.validateScope(scope);
+    if (!scopeCheck.ok) {
+      sendJson(res, 400, { error: "invalid_scope" });
       return;
     }
 
     const code = newId("mcp_code", 24);
-    data.codes[code] = {
+    data.codes[hashStoreKey(code)] = {
       client_id: clientId,
       redirect_uri: redirectUri,
-      challenge: challenge || null,
+      challenge,
       method,
-      scope,
+      scope: scopeCheck.scope,
       resource,
       exp: Date.now() / 1000 + this.config.codeTtl,
       used: false,
@@ -667,7 +707,10 @@ export class OAuthService {
     const cli = cid ? data.clients[cid] : undefined;
     if (!cli) return { clientId: cid, authed: false };
     if (cli.secret) {
-      if (!csec || !ctEq(csec, cli.secret)) {
+      const matches = isHashedValue(cli.secret)
+        ? ctEq(hashStoreKey(csec), cli.secret)
+        : ctEq(csec, cli.secret);
+      if (!csec || !matches) {
         return { clientId: cid, authed: false };
       }
       return { clientId: cid, authed: true };
@@ -726,7 +769,7 @@ export class OAuthService {
     scope: string,
   ): string {
     const at = newId("mcp_at", 32);
-    data.access[at] = {
+    data.access[hashStoreKey(at)] = {
       client_id: clientId,
       scope,
       exp: Date.now() / 1000 + this.config.accessTtl,
@@ -742,15 +785,24 @@ export class OAuthService {
     const code = form.get("code") ?? "";
     const verifier = form.get("code_verifier") ?? "";
     const redirectUri = form.get("redirect_uri") ?? "";
+    const resource = form.get("resource") ?? "";
     if (!code || !redirectUri) {
       sendJson(res, 400, { error: "invalid_request" });
+      return;
+    }
+    if (!this.validResource(resource)) {
+      sendJson(res, 400, {
+        error: "invalid_target",
+        error_description: "resource does not match server resource URL",
+      });
       return;
     }
 
     const data = this.store.load();
     this.store.purgeExpired(data);
     const { clientId, authed } = this.authenticateClient(req, form, data);
-    const rec = data.codes[code];
+    const codeKey = data.codes[hashStoreKey(code)] ? hashStoreKey(code) : code;
+    const rec = data.codes[codeKey];
     if (!rec || rec.used) {
       sendJson(res, 400, { error: "invalid_grant" });
       return;
@@ -763,23 +815,21 @@ export class OAuthService {
       sendJson(res, 400, { error: "invalid_grant" });
       return;
     }
-    if (rec.challenge) {
-      if ((rec.method || "S256") !== "S256") {
-        sendJson(res, 400, { error: "invalid_grant" });
-        return;
-      }
-      if (!verifier || !ctEq(pkceS256(verifier), rec.challenge)) {
-        sendJson(res, 400, { error: "invalid_grant" });
-        return;
-      }
+    if (!rec.challenge || (rec.method || "S256") !== "S256") {
+      sendJson(res, 400, { error: "invalid_grant" });
+      return;
+    }
+    if (!verifier || !ctEq(pkceS256(verifier), rec.challenge)) {
+      sendJson(res, 400, { error: "invalid_grant" });
+      return;
     }
 
     rec.used = true;
-    delete data.codes[code];
+    delete data.codes[codeKey];
     const scope = rec.scope || this.config.scopes.join(" ");
     const at = this.issueAccess(data, clientId, scope);
     const rt = newId("mcp_rt", 32);
-    data.refresh[rt] = {
+    data.refresh[hashStoreKey(rt)] = {
       client_id: clientId,
       scope,
       exp: this.refreshExp(),
@@ -801,15 +851,24 @@ export class OAuthService {
     form: URLSearchParams,
   ): void {
     const rtSubmitted = form.get("refresh_token") ?? "";
+    const resource = form.get("resource") ?? "";
     if (!rtSubmitted) {
       sendJson(res, 400, { error: "invalid_request" });
+      return;
+    }
+    if (!this.validResource(resource)) {
+      sendJson(res, 400, {
+        error: "invalid_target",
+        error_description: "resource does not match server resource URL",
+      });
       return;
     }
 
     const data = this.store.load();
     this.store.purgeExpired(data);
     const { clientId, authed } = this.authenticateClient(req, form, data);
-    const rec = data.refresh[rtSubmitted];
+    const rtKey = data.refresh[hashStoreKey(rtSubmitted)] ? hashStoreKey(rtSubmitted) : rtSubmitted;
+    const rec = data.refresh[rtKey];
     if (!rec || rec.client_id !== clientId || !authed) {
       sendJson(res, 400, { error: "invalid_grant" });
       return;
@@ -819,9 +878,9 @@ export class OAuthService {
     const at = this.issueAccess(data, clientId, scope);
     let rt = rtSubmitted;
     if (this.config.refreshRotate) {
-      delete data.refresh[rtSubmitted];
+      delete data.refresh[rtKey];
       rt = newId("mcp_rt", 32);
-      data.refresh[rt] = {
+      data.refresh[hashStoreKey(rt)] = {
         client_id: clientId,
         scope,
         exp: this.refreshExp(),

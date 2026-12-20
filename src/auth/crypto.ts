@@ -15,6 +15,18 @@ export function pkceS256(verifier: string): string {
   return crypto.createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
+export function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function parseScopeList(scope: string | undefined): string[] {
+  if (!scope) return [];
+  return scope
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function validRedirectUri(uri: unknown, maxLen = 2048): uri is string {
   if (typeof uri !== "string" || uri.length === 0 || uri.length > maxLen) {
     return false;

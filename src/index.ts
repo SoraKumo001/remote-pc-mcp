@@ -21,8 +21,14 @@ export interface AppInstance {
   close(): Promise<void>;
 }
 
+const MAX_MCP_SESSIONS = 32;
+const SESSION_IDLE_MS = 60 * 60 * 1000;
+
 interface McpSession {
   transport: StreamableHTTPServerTransport;
+  who: string;
+  scopes: string[];
+  lastSeen: number;
   dispose: () => Promise<void>;
 }
 
@@ -56,12 +62,26 @@ export async function createApp(
 
   const sessions = new Map<string, McpSession>();
 
+  const pruneSessions = async () => {
+    const now = Date.now();
+    for (const [sid, s] of [...sessions.entries()]) {
+      if (now - s.lastSeen > SESSION_IDLE_MS) {
+        console.log(`[mcp] expiring idle session ${sid}`);
+        await s.dispose();
+      }
+    }
+  };
+
   const handleMcp = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const authRes = auth.checkBearerAuth(req);
     if (!authRes.ok) {
       auth.sendUnauthorized(req, res, authRes.reason ?? "missing");
       return;
     }
+    const actor = authRes.who ?? "unknown";
+    const scopes = authRes.scopes ?? [];
+
+    await pruneSessions();
 
     const method = (req.method ?? "GET").toUpperCase();
     if (method === "HEAD") {
@@ -99,8 +119,31 @@ export async function createApp(
     }
 
     let session = sessionId ? sessions.get(sessionId) : undefined;
+    if (session && session.who !== actor) {
+      sendJson(res, 403, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32003,
+          message: "Forbidden: session belongs to a different client",
+        },
+      });
+      return;
+    }
     if (!session) {
       if (method === "POST" && isInitializeRequest(parsedBody)) {
+        if (sessions.size >= MAX_MCP_SESSIONS) {
+          sendJson(res, 429, {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32000,
+              message: "Too many active MCP sessions",
+            },
+          });
+          return;
+        }
+        const assignedSessionId = crypto.randomUUID();
         const mcpServer = createMcpServer({
           config,
           driver,
@@ -108,12 +151,18 @@ export async function createApp(
           killSwitch,
           audit,
           desktopBridge,
+          actor,
+          sessionId: assignedSessionId,
+          scopes,
         });
         const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => crypto.randomUUID(),
+          sessionIdGenerator: () => assignedSessionId,
           onsessioninitialized: (sid) => {
             sessions.set(sid, {
               transport,
+              who: actor,
+              scopes,
+              lastSeen: Date.now(),
               dispose: async () => {
                 sessions.delete(sid);
                 try {
@@ -151,13 +200,20 @@ export async function createApp(
       return;
     }
 
+    session.lastSeen = Date.now();
     await session.transport.handleRequest(req, res, parsedBody);
   };
 
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host || `${config.listenHost}:${config.listenPort}`;
-      const url = new URL(req.url ?? "/", `http://${host}`);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", `http://${host}`);
+      } catch {
+        sendJson(res, 400, { error: "invalid_request" });
+        return;
+      }
 
       if (url.pathname === "/healthz") {
         const body = Buffer.from("ok", "utf8");
@@ -192,6 +248,10 @@ export async function createApp(
       }
     }
   });
+
+  // Defend against slow-header attacks while preserving long-lived SSE streams.
+  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 65_000;
 
   // Enable TCP keepalive to detect half-open clients (matches proxy/server.py).
   server.on("connection", (socket) => {

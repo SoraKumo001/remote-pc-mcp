@@ -195,6 +195,8 @@ describe("Computer Use MCP tools", () => {
     const auditText = fs.readFileSync(path.join(confDir, "audit.jsonl"), "utf8");
     expect(auditText).not.toContain("秘密パスワード");
     expect(auditText).toContain("<redacted length=7>");
+    expect(auditText).toContain('"actor":"master"');
+    expect(auditText).toContain('"sessionId":');
 
     // UI Automation tools work (text-only fallback for image-less clients)
     const uiRes = await client.callTool({ name: "ui_tree", arguments: { interactiveOnly: true } });

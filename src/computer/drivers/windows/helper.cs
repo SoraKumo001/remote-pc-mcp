@@ -492,7 +492,7 @@ internal static class Program
             srcH = Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN);
         }
 
-        if (srcW <= 0 || srcH <= 0)
+        if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384)
             throw new InvalidOperationException("Invalid capture bounds: " + srcW + "x" + srcH);
 
         int maxWidth = GetInt(p, "maxWidth", 1280);
@@ -659,8 +659,11 @@ internal static class Program
         }
         if (ct == "Edit" || ct == "ComboBox" || ct == "Document")
         {
-            string val = TryGetElementValue(el);
-            if (!string.IsNullOrEmpty(val)) d["value"] = val;
+            if (!cur.IsPassword)
+            {
+                string val = TryGetElementValue(el);
+                if (!string.IsNullOrEmpty(val)) d["value"] = val;
+            }
         }
         return d;
     }
@@ -816,14 +819,18 @@ internal static class Program
         };
     }
 
-    private static T AwaitWinRt<T>(Windows.Foundation.IAsyncOperation<T> op)
+    private static T AwaitWinRt<T>(Windows.Foundation.IAsyncOperation<T> op, int timeoutMs = 25000)
     {
         using (var done = new ManualResetEventSlim(false))
         {
             op.Completed = (info, status) => done.Set();
             if (op.Status == Windows.Foundation.AsyncStatus.Started)
             {
-                done.Wait();
+                if (!done.Wait(timeoutMs))
+                {
+                    try { op.Cancel(); } catch { }
+                    throw new TimeoutException("WinRT async operation timed out after " + timeoutMs + "ms");
+                }
             }
             if (op.Status == Windows.Foundation.AsyncStatus.Error)
             {
@@ -883,7 +890,7 @@ internal static class Program
             srcH = Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN);
         }
 
-        if (srcW <= 0 || srcH <= 0)
+        if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384)
             throw new InvalidOperationException("Invalid OCR bounds: " + srcW + "x" + srcH);
 
         string langTag = GetStr(p, "language", "").Trim();

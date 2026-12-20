@@ -153,6 +153,12 @@ export class WindowsComputerDriver implements ComputerDriver {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        // Kill hung helper so subsequent calls cleanly restart it.
+        try {
+          this.child?.kill();
+        } catch {
+          // ignore
+        }
         reject(new Error(`Windows helper timeout after ${timeoutMs}ms (${method})`));
       }, timeoutMs);
       this.pending.set(id, {

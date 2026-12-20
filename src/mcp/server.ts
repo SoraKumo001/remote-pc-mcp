@@ -20,6 +20,9 @@ export interface CreateMcpServerDeps {
   killSwitch: KillSwitch;
   audit: AuditLogger;
   desktopBridge: DesktopCommanderBridge | null;
+  actor?: string;
+  sessionId?: string;
+  scopes?: string[];
 }
 
 type RawRequestHandler = (
@@ -32,6 +35,7 @@ interface InternalHandlerHost {
 }
 
 export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
+  const scopeSet = new Set(deps.scopes ?? deps.config.scopes);
   const server = new McpServer(
     {
       name: "remote-pc-mcp",
@@ -51,6 +55,9 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
       coords: deps.coords,
       killSwitch: deps.killSwitch,
       audit: deps.audit,
+      actor: deps.actor,
+      sessionId: deps.sessionId,
+      scopes: deps.scopes,
     });
   }
 
@@ -85,7 +92,42 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
       if (name.startsWith(prefix)) {
         const realName = name.slice(prefix.length);
         const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-        return (await bridge.callTool(realName, args)) as CallToolResult;
+        const auditBase = {
+          tool: name,
+          actor: deps.actor,
+          sessionId: deps.sessionId,
+          details: { argKeys: Object.keys(args) },
+        };
+
+        if (!scopeSet.has("mcp:write")) {
+          const msg = "Insufficient scope: Desktop Commander tools require mcp:write";
+          deps.audit.log({ ...auditBase, ok: false, error: msg });
+          return {
+            content: [{ type: "text", text: `Error: ${msg}` }],
+            isError: true,
+          } as CallToolResult;
+        }
+        if (deps.config.computerUseReadOnly) {
+          const msg = "Desktop Commander tools are disabled in read-only mode (COMPUTER_USE_READ_ONLY=true)";
+          deps.audit.log({ ...auditBase, ok: false, error: msg });
+          return {
+            content: [{ type: "text", text: `Error: ${msg}` }],
+            isError: true,
+          } as CallToolResult;
+        }
+        try {
+          deps.killSwitch.assertAllowed();
+          const result = (await bridge.callTool(realName, args)) as CallToolResult;
+          deps.audit.log({ ...auditBase, ok: !result.isError });
+          return result;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          deps.audit.log({ ...auditBase, ok: false, error: msg });
+          return {
+            content: [{ type: "text", text: `Error: ${msg}` }],
+            isError: true,
+          } as CallToolResult;
+        }
       }
       if (!prevCall) {
         throw new Error(`Unknown tool: ${name}`);

@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import { sha256Hex } from "./crypto.js";
 import { writeSecretFileAtomic } from "./secrets.js";
 
 export interface OAuthClientRecord {
+  /** Stored as `sha256:<hex>` (or legacy plaintext, migrated on save). */
   secret: string;
   redirect_uris: string[];
   name: string;
@@ -39,10 +41,22 @@ export interface OAuthStoreData {
   refresh: Record<string, OAuthRefreshRecord>;
 }
 
+const HASH_PREFIX = "sha256:";
+
+export function hashStoreKey(raw: string): string {
+  return raw.startsWith(HASH_PREFIX) ? raw : `${HASH_PREFIX}${sha256Hex(raw)}`;
+}
+
+export function isHashedValue(value: string): boolean {
+  return value.startsWith(HASH_PREFIX);
+}
+
 export class OAuthStore {
+  private cache: OAuthStoreData | null = null;
+
   constructor(private readonly storeFile: string) {}
 
-  load(): OAuthStoreData {
+  private readFromDisk(): OAuthStoreData {
     try {
       const raw = fs.readFileSync(this.storeFile, "utf8");
       const parsed = JSON.parse(raw) as Partial<OAuthStoreData>;
@@ -61,7 +75,22 @@ export class OAuthStore {
     }
   }
 
+  /** Returns the cached store data (loads from disk once). */
+  load(): OAuthStoreData {
+    if (!this.cache) {
+      this.cache = this.readFromDisk();
+    }
+    return this.cache;
+  }
+
+  /** Forces a fresh read from disk. */
+  reload(): OAuthStoreData {
+    this.cache = this.readFromDisk();
+    return this.cache;
+  }
+
   save(data: OAuthStoreData): void {
+    this.cache = data;
     writeSecretFileAtomic(this.storeFile, JSON.stringify(data, null, 2));
   }
 

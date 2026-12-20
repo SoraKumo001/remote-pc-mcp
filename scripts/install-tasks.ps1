@@ -15,6 +15,9 @@ $PublicHost = $PublicHost.Trim()
 if ($PublicHost -notmatch '^[A-Za-z0-9.-]+(:\d+)?$') {
     throw "Pass bare public host name without scheme or path (e.g. my-pc.tailnet.ts.net): '$PublicHost'"
 }
+if ($ConfDir -match '[&|%""^<>]') {
+    throw "ConfDir contains unsafe cmd metacharacters: '$ConfDir'"
+}
 
 $RepoDir = Split-Path -Parent $PSScriptRoot
 $DistEntry = Join-Path $RepoDir "dist\index.js"
@@ -29,19 +32,21 @@ $StartCmd = Join-Path $ConfDir "start-remote-pc-mcp.cmd"
 $LogFile = Join-Path $ConfDir "server.log"
 
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
+$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls $ConfDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)F" | Out-Null
 
 $dcFlag = if ($EnableDesktopCommander) { "true" } else { "false" }
 $roFlag = if ($ReadOnly) { "true" } else { "false" }
 
 $cmdLines = @(
     "@echo off",
-    "set MCP_PROXY_HOST=127.0.0.1",
-    "set MCP_PROXY_PORT=$Port",
-    "set MCP_PUBLIC_HOST=$PublicHost",
-    "set MCP_PROXY_CONF=$ConfDir",
-    "set ENABLE_COMPUTER_USE=true",
-    "set COMPUTER_USE_READ_ONLY=$roFlag",
-    "set ENABLE_DESKTOP_COMMANDER=$dcFlag",
+    "set `"MCP_PROXY_HOST=127.0.0.1`"",
+    "set `"MCP_PROXY_PORT=$Port`"",
+    "set `"MCP_PUBLIC_HOST=$PublicHost`"",
+    "set `"MCP_PROXY_CONF=$ConfDir`"",
+    "set `"ENABLE_COMPUTER_USE=true`"",
+    "set `"COMPUTER_USE_READ_ONLY=$roFlag`"",
+    "set `"ENABLE_DESKTOP_COMMANDER=$dcFlag`"",
     "cd /d `"$RepoDir`"",
     "`"$Node`" `"$DistEntry`" >> `"$LogFile`" 2>&1"
 )
@@ -54,7 +59,6 @@ if ($Existing) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
 }
 
-$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $Action = New-ScheduledTaskAction -Execute $Wscript -Argument "`"$Vbs`" `"$StartCmd`""
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited

@@ -1,9 +1,27 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../config.js";
 
+function hardenWindowsAcl(targetPath: string, isDir: boolean): void {
+  if (process.platform !== "win32") return;
+  const user = process.env.USERNAME;
+  if (!user) return;
+  const principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
+  const grant = isDir ? `${principal}:(OI)(CI)F` : `${principal}:F`;
+  try {
+    execFileSync("icacls", [targetPath, "/inheritance:r", "/grant:r", grant], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+  } catch {
+    // Best-effort: ignore on filesystems or environments that reject icacls
+  }
+}
+
 export function ensureConfDir(confDir: string): void {
+  const existed = fs.existsSync(confDir);
   fs.mkdirSync(confDir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
     try {
@@ -11,6 +29,8 @@ export function ensureConfDir(confDir: string): void {
     } catch {
       // ignore chmod errors on unsupported filesystems
     }
+  } else if (!existed) {
+    hardenWindowsAcl(confDir, true);
   }
 }
 
@@ -31,6 +51,8 @@ export function writeSecretFileAtomic(filePath: string, content: string): void {
     } catch {
       // ignore
     }
+  } else {
+    hardenWindowsAcl(filePath, false);
   }
 }
 
