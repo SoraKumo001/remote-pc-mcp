@@ -137,6 +137,22 @@ Invoke-WebRequest http://127.0.0.1:8020/healthz
 
 > **注意**: `owner_code`、`master_bearer`、`cookie_secret`、`store.json` は他人に共有しないでください。作成時に現ユーザーのみアクセスできるよう NTFS ACL が自動設定されます。
 
+# Gemini Task での連携方法
+
+MCPのインストール時はネイティブのGeminiアプリではなくWeb推奨(設定後はアプリでも利用可能)
+
+1. 設定ボタン
+2. パーソナルインテリジェンス
+3. アプリ連携
+4. ←連携サービスを押す
+5. +カスタム
+6. MCP サーバーの URL に `https://<マシン名>.<tailnet名>.ts.net/mcp` を入力
+7. コード入力画面が出たら`Get-Content "$env:USERPROFILE\.config\remote-pc-mcp\owner_code"`のコードを設定
+
+認証前後でエラーがでる場合は3回ぐらい繰り返すと通ります
+
+Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mcp`を入れてください。接続が外れた場合も再度入れる必要があります。
+
 ---
 
 ## 提供ツール（Computer Use）
