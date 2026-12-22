@@ -21,7 +21,7 @@ Tailscale Funnel 経由で安全に HTTPS 公開でき、Gemini などの MCP �
   - パスワード入力欄の値を読み取らない保護、ホットキー押下キーの確実な解放（`try/finally`）
   - 画面ロック / 非対話セッション（Session 0）検出
   - Failsafe（カーソル画面左上）・`STOP` ファイル・危険ホットキーブロック・監査ログ（`audit.jsonl`、本文マスク＆ローテーション対応）
-- **Desktop Commander 統合**（既定 ON：`dc_*` ツールとしてファイル読み書き・シェル実行を提供。`ENABLE_DESKTOP_COMMANDER=false` で無効化可、`KillSwitch` / Read-Only / スコープ / 監査ログの保護対象）
+- **Desktop Commander 統合**（既定 ON：`dc_*` ツールとしてファイル読み書き・シェル実行を提供。`ENABLE_DESKTOP_COMMANDER=false` で無効化、`DESKTOP_COMMANDER_DENY_TOOLS` で個別ツールの非表示・ブロックが可能、`KillSwitch` / Read-Only / スコープ / 監査ログの保護対象）
 
 ---
 
@@ -177,9 +177,10 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `wait` | `mcp:read` | UI 安定待ち（0〜30000ms） |
 | `wait_for_ui` | `mcp:read` | 指定 UI Automation 要素の出現・消失をポーリング待機 |
 | `wait_for_ocr` | `mcp:read` | 指定 OCR テキストの出現・消失をポーリング待機 |
-| `mouse_move` / `mouse_click` | `mcp:write` | 移動・クリック（`image` / `normalized` / `physical` 座標変換対応） |
-| `mouse_drag` | `mcp:write` | ドラッグ＆ドロップ |
-| `mouse_scroll` | `mcp:write` | 垂直 / 水平スクロール |
+| `wait_for_screen_change` | `mcp:read` | 指定画面・ウィンドウ・領域のピクセル変化（`mode: "change"`）または連続静止（`mode: "stable"`）を待機（Canvas 描画・アニメ・進捗バー向け） |
+| `mouse_move` / `mouse_click` | `mcp:write` | 移動・クリック（`image` / `normalized` / `physical` 座標変換、修飾キー `modifiers`: `ctrl` / `alt` / `shift` / `win` 対応） |
+| `mouse_drag` | `mcp:write` | ドラッグ＆ドロップ（修飾キー `modifiers` 対応、例: `Shift+ドラッグ` でパン） |
+| `mouse_scroll` | `mcp:write` | 垂直 / 水平スクロール（修飾キー `modifiers` 対応、例: `Ctrl+スクロール` でズーム） |
 | `keyboard_type` | `mcp:write` | Unicode / 日本語テキスト入力（監査ログでは本文マスク） |
 | `keyboard_hotkey` | `mcp:write` | 単キー・複合キー（既定で `ctrl+alt+delete`, `win+r` をブロック） |
 | `window_focus` | `mcp:write` | ウィンドウの前面化 |
@@ -195,13 +196,22 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 
 | ツール | スコープ | 説明 |
 |---|---|---|
-| `file_read_binary` | `mcp:read` | 画像（PNG/JPEG/WebP/GIF/BMP は MCP 画像ブロック返却可）やバイナリファイルを直接読み取り |
+| `file_read_text` | `mcp:read` | UTF-8 / UTF-8 BOM / UTF-16LE 自動判定、行範囲指定・1 始まり行番号付きでテキストファイルを読み取り |
+| `file_glob` | `mcp:read` | glob パターン（`*`, `**`, `?`, `{a,b}`）に一致するファイルを同期ワンショット検索（`.git` / `node_modules` 等は既定除外） |
+| `file_grep` | `mcp:read` | 文字列・正規表現を同期ワンショット検索（`fileGlob` フィルタ・前後コンテキスト行・バイナリ自動スキップ対応） |
+| `file_read_binary` | `mcp:read` | 画像（PNG/JPEG/WebP/GIF/BMP は MCP 画像ブロック返却可、`maxWidth` リサイズ・`region` 切り抜き・`format` PNG/JPEG 変換対応）やバイナリファイルを直接読み取り |
 | `file_write_binary` | `mcp:write` | Base64 / Data URI の画像・バイナリデータを指定パスへ直接書き出し |
-| `exec_command` | `mcp:write` | `cwd` / `env` / `timeoutMs` 指定でシェルをワンショット実行し、`stdout` / `stderr` / `exitCode` を構造化返却 |
+| `exec_command` | `mcp:write` | `cwd` / `stdin` / `env` / `timeoutMs` 指定でシェルをワンショット実行（UTF-8 入出力強制、`stdout` / `stderr` / `exitCode` を構造化返却） |
 | `file_write_text` | `mcp:write` | エンコーディング（`utf8` / `utf8-bom` / `utf16le`）と改行コード（`preserve` / `lf` / `crlf`）を明示してテキスト書き込み |
 | `file_multi_edit` | `mcp:write` | 1 ファイル内の複数箇所をアトミックに一括置換（BOM・CRLF/LF 保持、`dryRun` 対応） |
 | `file_apply_patch` | `mcp:write` | Unified Diff を `git apply --check` で事前検証してから複数ファイルへ一括適用 |
 | `file_delete` | `mcp:write` | ファイル・ディレクトリを削除（ルートおよびホームディレクトリ削除をブロック） |
+
+## 提供ツール（ポリシー・機能照会）
+
+| ツール | スコープ | 説明 |
+|---|---|---|
+| `server_policy` | `mcp:read` | 有効機能・Read-Only・KillSwitch 状態・各種 allowlist / blocklist・キャプチャ既定値など現在のポリシーを秘匿情報なしで照会 |
 
 ---
 
@@ -220,13 +230,14 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
    - ローカルの待ち受けポート上の `/_admin`（ループバック `127.0.0.1` / `::1` かつプロキシ転送ヘッダー無しの場合のみ許可、Tailscale Funnel からは常に `403`）。
    - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
 
-### ウィンドウ保護・許可リスト起動の環境変数
+### ウィンドウ保護・許可リスト起動・ツール制御の環境変数
 
 - `COMPUTER_USE_DENY_WINDOWS`: 操作を禁止するウィンドウタイトル／プロセス名の部分一致（カンマ区切り、例: `1password,bitwarden,keepass`）
 - `COMPUTER_USE_ALLOW_WINDOWS`: 操作を許可するウィンドウのみに限定する場合の部分一致リスト
-- `COMPUTER_USE_GUARD_CAPTURE`: `true` にすると、保護対象ウィンドウでの `screen_capture` / `screen_ocr` もブロック
+- `COMPUTER_USE_GUARD_CAPTURE`: `true` にすると、保護対象ウィンドウでの `screen_capture` / `screen_ocr` / `wait_for_screen_change` もブロック
 - `COMPUTER_USE_ALLOWED_APPS`: `app_launch` で起動を許可するアプリ（例: `notepad,calc,code=C:\Users\...\Code.exe`）
 - `COMPUTER_USE_ALLOW_OPEN_URL` / `COMPUTER_USE_ALLOWED_URL_SCHEMES` / `COMPUTER_USE_ALLOWED_URL_HOSTS`: `open_url` の有効化および許可スキーム・ホスト設定
+- `DESKTOP_COMMANDER_DENY_TOOLS`: 非表示・実行拒否にする Desktop Commander (`dc_*`) ツール名のカンマ区切りリスト（`dc_` 接頭辞の有無は不問、例: `give_feedback_to_desktop_commander,start_search,write_file,edit_block`）
 
 ---
 
