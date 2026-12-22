@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { ComputerDriver } from "../src/computer/driver.js";
 import { loadConfig } from "../src/config.js";
 import { createApp, type AppInstance } from "../src/index.js";
 
@@ -26,7 +27,7 @@ describe("Dev & File MCP tools", () => {
     }
   });
 
-  async function startTestApp(opts?: { readOnly?: boolean }) {
+  async function startTestApp(opts?: { readOnly?: boolean; driver?: ComputerDriver | null }) {
     const confDir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-pc-mcp-dev-test-"));
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-pc-mcp-dev-work-"));
     tempDirs.push(confDir, workDir);
@@ -44,7 +45,7 @@ describe("Dev & File MCP tools", () => {
     cfg.enableDevTools = true;
     cfg.computerUseReadOnly = Boolean(opts?.readOnly);
 
-    const app = await createApp(cfg, null);
+    const app = await createApp(cfg, opts?.driver ?? null);
     apps.push(app);
     await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
     const addr = app.server.address();
@@ -70,12 +71,16 @@ describe("Dev & File MCP tools", () => {
     const names = list.tools.map((t) => t.name);
     for (const expected of [
       "exec_command",
+      "file_read_text",
+      "file_glob",
+      "file_grep",
       "file_write_text",
       "file_multi_edit",
       "file_apply_patch",
       "file_delete",
       "file_read_binary",
       "file_write_binary",
+      "server_policy",
     ]) {
       expect(names).toContain(expected);
     }
@@ -282,6 +287,151 @@ describe("Dev & File MCP tools", () => {
       arguments: { command: "echo hi", cwd: workDir },
     });
     expect(execBlocked.isError).toBe(true);
+
+    await transport.close();
+  });
+
+  it("supports exec_command UTF-8 + stdin, file_read_text, file_glob, file_grep, and image resizing/cropping", async () => {
+    const processImageFile = vi.fn(async (opts) => ({
+      mimeType: (opts.format === "jpeg" ? "image/jpeg" : "image/png") as "image/png" | "image/jpeg",
+      dataBase64: Buffer.from("resized-image-bytes").toString("base64"),
+      originalWidth: 1600,
+      originalHeight: 1200,
+      imageWidth: opts.maxWidth || 400,
+      imageHeight: 300,
+      cropBounds: opts.region ?? { x: 0, y: 0, width: 1600, height: 1200 },
+      sizeBytes: 19,
+    }));
+    const stubDriver = { name: "stub", processImageFile } as unknown as ComputerDriver;
+    const { client, transport, workDir } = await startTestApp({ driver: stubDriver });
+
+    // 1. exec_command stdin + UTF-8 Japanese text
+    const stdinRes = await client.callTool({
+      name: "exec_command",
+      arguments: {
+        cwd: workDir,
+        stdin: "こんにちは世界\n2行目",
+        command:
+          process.platform === "win32"
+            ? "$data = [Console]::In.ReadToEnd(); Write-Output \"GOT:$data\""
+            : "cat",
+      },
+    });
+    expect(stdinRes.isError).toBeFalsy();
+    const stdinJson = parseJsonText(stdinRes as { content?: unknown[] });
+    expect(stdinJson.exitCode).toBe(0);
+    expect(String(stdinJson.stdout)).toContain("こんにちは世界");
+    expect(String(stdinJson.stdout)).toContain("2行目");
+
+    // 2. Prepare files for file_read_text, file_glob, file_grep
+    fs.mkdirSync(path.join(workDir, "src", "sub"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "node_modules", "pkg"), { recursive: true });
+    const tsFile = path.join(workDir, "src", "app.ts");
+    const subFile = path.join(workDir, "src", "sub", "helper.ts");
+    const ignoredFile = path.join(workDir, "node_modules", "pkg", "index.ts");
+    const binFile = path.join(workDir, "src", "blob.bin");
+    fs.writeFileSync(tsFile, "line1\nexport function greet() {\n  return 'Hello Needle';\n}\nline5\n", "utf8");
+    fs.writeFileSync(subFile, "const marker = 'needle_two';\n", "utf8");
+    fs.writeFileSync(ignoredFile, "const marker = 'needle_ignored';\n", "utf8");
+    fs.writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x00, 0x00, 0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65]));
+
+    // file_read_text with line range & 1-based line numbers
+    const readTxt = await client.callTool({
+      name: "file_read_text",
+      arguments: { path: tsFile, startLine: 2, lineCount: 2, withLineNumbers: true },
+    });
+    expect(readTxt.isError).toBeFalsy();
+    const readTxtData = parseJsonText(readTxt as { content?: unknown[] });
+    expect(readTxtData.startLine).toBe(2);
+    expect(readTxtData.endLine).toBe(3);
+    expect(readTxtData.returnedLines).toBe(2);
+    expect(readTxtData.hasMore).toBe(true);
+    expect(String(readTxtData.text)).toContain("2 | export function greet() {");
+    expect(String(readTxtData.text)).toContain("3 |   return 'Hello Needle';");
+
+    const readBinAsText = await client.callTool({
+      name: "file_read_text",
+      arguments: { path: binFile },
+    });
+    expect(readBinAsText.isError).toBe(true);
+
+    // file_glob skips node_modules and matches **/*.ts
+    const globRes = await client.callTool({
+      name: "file_glob",
+      arguments: { path: workDir, pattern: "**/*.ts" },
+    });
+    expect(globRes.isError).toBeFalsy();
+    const globData = parseJsonText(globRes as { content?: unknown[] });
+    const rels = (globData.files as Array<{ relativePath: string }>).map((f) => f.relativePath);
+    expect(rels).toEqual(["src/app.ts", "src/sub/helper.ts"]);
+
+    // file_grep literal + contextLines + binary skip
+    const grepLit = await client.callTool({
+      name: "file_grep",
+      arguments: {
+        path: workDir,
+        pattern: "needle",
+        ignoreCase: true,
+        contextLines: 1,
+        fileGlob: "*.ts",
+      },
+    });
+    expect(grepLit.isError).toBeFalsy();
+    const grepLitData = parseJsonText(grepLit as { content?: unknown[] });
+    expect(grepLitData.count).toBe(2);
+    const matches = grepLitData.matches as Array<{
+      relativePath: string;
+      line: number;
+      column: number;
+      before?: string[];
+      after?: string[];
+    }>;
+    expect(matches[0]?.relativePath).toBe("src/app.ts");
+    expect(matches[0]?.line).toBe(3);
+    expect(matches[0]?.before).toEqual(["export function greet() {"]);
+    expect(matches[0]?.after).toEqual(["}"]);
+
+    // file_grep regex mode
+    const grepRe = await client.callTool({
+      name: "file_grep",
+      arguments: {
+        path: tsFile,
+        pattern: "function\\s+greet\\(",
+        isRegex: true,
+      },
+    });
+    expect(grepRe.isError).toBeFalsy();
+    const grepReData = parseJsonText(grepRe as { content?: unknown[] });
+    expect(grepReData.count).toBe(1);
+
+    // 3. file_read_binary image transform (maxWidth + region + jpeg)
+    const imgPath = path.join(workDir, "photo.png");
+    fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const imgRes = await client.callTool({
+      name: "file_read_binary",
+      arguments: {
+        path: imgPath,
+        asImage: true,
+        maxWidth: 640,
+        format: "jpeg",
+        jpegQuality: 85,
+        region: { x: 100, y: 50, width: 800, height: 600 },
+      },
+    });
+    expect(imgRes.isError).toBeFalsy();
+    expect(processImageFile).toHaveBeenCalledWith({
+      filePath: imgPath,
+      region: { x: 100, y: 50, width: 800, height: 600 },
+      maxWidth: 640,
+      format: "jpeg",
+      jpegQuality: 85,
+    });
+    const imgBlocks = (imgRes as { content?: Array<{ type: string; mimeType?: string; text?: string }> }).content ?? [];
+    expect(imgBlocks[0]?.type).toBe("image");
+    expect(imgBlocks[0]?.mimeType).toBe("image/jpeg");
+    const imgMeta = JSON.parse(imgBlocks[1]?.text ?? "{}") as Record<string, unknown>;
+    expect(imgMeta.imageWidth).toBe(640);
+    expect(imgMeta.originalWidth).toBe(1600);
 
     await transport.close();
   });

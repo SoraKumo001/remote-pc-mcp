@@ -156,6 +156,22 @@ function createMockDriver(): ComputerDriver {
         },
       ],
     })),
+    sampleScreenGrid: vi.fn(async () => ({
+      width: 4,
+      height: 4,
+      pixelsBase64: Buffer.alloc(4 * 4 * 3, 10).toString("base64"),
+      originalBounds: { x: 0, y: 0, width: 800, height: 600 },
+    })),
+    processImageFile: vi.fn(async () => ({
+      mimeType: "image/png" as const,
+      dataBase64: Buffer.from("mock-img").toString("base64"),
+      originalWidth: 800,
+      originalHeight: 600,
+      imageWidth: 400,
+      imageHeight: 300,
+      cropBounds: { x: 0, y: 0, width: 800, height: 600 },
+      sizeBytes: 8,
+    })),
   };
 }
 
@@ -392,5 +408,101 @@ describe("Computer Use MCP tools", () => {
     });
     expect(clipWriteImg.isError).not.toBe(true);
     expect(driver.writeClipboardImage).toHaveBeenCalled();
+
+    // Mouse actions with modifier keys (ctrl / shift)
+    await client.callTool({
+      name: "mouse_click",
+      arguments: { x: 100, y: 200, coordSpace: "physical", modifiers: ["ctrl"] },
+    });
+    expect(driver.clickMouse).toHaveBeenLastCalledWith({
+      x: 100,
+      y: 200,
+      button: "left",
+      clicks: 1,
+      modifiers: ["ctrl"],
+    });
+
+    await client.callTool({
+      name: "mouse_drag",
+      arguments: {
+        fromX: 10,
+        fromY: 20,
+        toX: 110,
+        toY: 120,
+        coordSpace: "physical",
+        modifiers: ["shift"],
+      },
+    });
+    expect(driver.dragMouse).toHaveBeenLastCalledWith({
+      fromX: 10,
+      fromY: 20,
+      toX: 110,
+      toY: 120,
+      button: "left",
+      steps: 12,
+      modifiers: ["shift"],
+    });
+
+    await client.callTool({
+      name: "mouse_scroll",
+      arguments: { deltaY: 120, x: 300, y: 400, coordSpace: "physical", modifiers: ["ctrl"] },
+    });
+    expect(driver.scrollMouse).toHaveBeenLastCalledWith({
+      x: 300,
+      y: 400,
+      deltaX: 0,
+      deltaY: 120,
+      modifiers: ["ctrl"],
+    });
+
+    // wait_for_screen_change (mode='change' and mode='stable')
+    const darkGrid = {
+      width: 4,
+      height: 4,
+      pixelsBase64: Buffer.alloc(4 * 4 * 3, 10).toString("base64"),
+      originalBounds: { x: 0, y: 0, width: 800, height: 600 },
+    };
+    const brightGrid = {
+      width: 4,
+      height: 4,
+      pixelsBase64: Buffer.alloc(4 * 4 * 3, 220).toString("base64"),
+      originalBounds: { x: 0, y: 0, width: 800, height: 600 },
+    };
+    vi.mocked(driver.sampleScreenGrid!)
+      .mockResolvedValueOnce(darkGrid)
+      .mockResolvedValueOnce(darkGrid)
+      .mockResolvedValueOnce(brightGrid);
+    const waitChangeRes = await client.callTool({
+      name: "wait_for_screen_change",
+      arguments: { mode: "change", threshold: 0.05, intervalMs: 50, timeoutMs: 2000 },
+    });
+    const waitChangeJson = JSON.parse((waitChangeRes.content as Array<{ text: string }>)[0]!.text);
+    expect(waitChangeJson.matched).toBe(true);
+    expect(waitChangeJson.polls).toBe(3);
+    expect(waitChangeJson.changedRatio).toBe(1);
+
+    vi.mocked(driver.sampleScreenGrid!)
+      .mockResolvedValueOnce(darkGrid)
+      .mockResolvedValueOnce(brightGrid)
+      .mockResolvedValueOnce(brightGrid)
+      .mockResolvedValueOnce(brightGrid)
+      .mockResolvedValue(brightGrid);
+    const waitStableRes = await client.callTool({
+      name: "wait_for_screen_change",
+      arguments: { mode: "stable", threshold: 0.05, stableMs: 120, intervalMs: 50, timeoutMs: 2000 },
+    });
+    const waitStableJson = JSON.parse((waitStableRes.content as Array<{ text: string }>)[0]!.text);
+    expect(waitStableJson.matched).toBe(true);
+    expect(waitStableJson.timedOut).toBe(false);
+
+    // server_policy returns capabilities & safety settings
+    const policyRes = await client.callTool({ name: "server_policy", arguments: {} });
+    expect(policyRes.isError).not.toBe(true);
+    const policyJson = JSON.parse((policyRes.content as Array<{ text: string }>)[0]!.text);
+    expect(policyJson.readOnly).toBe(false);
+    expect(policyJson.features.computerUse).toBe(true);
+    expect(policyJson.features.imageProcessing).toBe(true);
+    expect(policyJson.features.screenChangeWatch).toBe(true);
+    expect(policyJson.blockedHotkeys).toContain("win+r");
   });
 });

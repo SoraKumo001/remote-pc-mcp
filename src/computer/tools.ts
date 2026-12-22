@@ -26,6 +26,41 @@ const coordSpaceSchema = z
   );
 
 const buttonSchema = z.enum(["left", "right", "middle"]).default("left");
+const modifiersSchema = z
+  .array(z.enum(["ctrl", "alt", "shift", "win"]))
+  .max(4)
+  .optional()
+  .describe("Optional modifier keys held during the mouse action (e.g. ['ctrl'], ['shift']). Always released in finally.");
+
+function computeGridDiff(
+  aBase64: string,
+  bBase64: string,
+  pixelDelta: number,
+): { changedRatio: number; meanDelta: number } {
+  const a = Buffer.from(aBase64, "base64");
+  const b = Buffer.from(bBase64, "base64");
+  const len = Math.min(a.length, b.length);
+  const pixelCount = Math.floor(len / 3);
+  if (pixelCount <= 0) {
+    return { changedRatio: aBase64 === bBase64 ? 0 : 1, meanDelta: 0 };
+  }
+  let changed = 0;
+  let totalDelta = 0;
+  for (let i = 0; i < pixelCount * 3; i += 3) {
+    const dr = Math.abs(a[i]! - b[i]!);
+    const dg = Math.abs(a[i + 1]! - b[i + 1]!);
+    const db = Math.abs(a[i + 2]! - b[i + 2]!);
+    const maxCh = dr > dg ? (dr > db ? dr : db) : dg > db ? dg : db;
+    totalDelta += (dr + dg + db) / 3;
+    if (maxCh >= pixelDelta) {
+      changed++;
+    }
+  }
+  return {
+    changedRatio: Number((changed / pixelCount).toFixed(4)),
+    meanDelta: Number((totalDelta / pixelCount).toFixed(2)),
+  };
+}
 
 function errorResult(message: string) {
   return {
@@ -310,12 +345,13 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
 
   server.tool(
     "mouse_click",
-    "Click the mouse at (x, y). Supports left/right/middle buttons and single/double/triple clicks.",
+    "Click the mouse at (x, y). Supports left/right/middle buttons, single/double/triple clicks, and optional modifier keys (ctrl/alt/shift/win).",
     {
       x: z.number(),
       y: z.number(),
       button: buttonSchema,
       clicks: z.number().int().min(1).max(3).default(1),
+      modifiers: modifiersSchema,
       coordSpace: coordSpaceSchema,
       captureId: z.string().optional(),
     },
@@ -327,14 +363,21 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
           y: pt.y,
           button: args.button,
           clicks: args.clicks,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
         });
-        return { ok: true, physical: pt, button: args.button, clicks: args.clicks };
+        return {
+          ok: true,
+          physical: pt,
+          button: args.button,
+          clicks: args.clicks,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
+        };
       }),
   );
 
   server.tool(
     "mouse_drag",
-    "Drag the mouse from (fromX, fromY) to (toX, toY).",
+    "Drag the mouse from (fromX, fromY) to (toX, toY), optionally holding modifier keys (e.g. Shift+drag to pan).",
     {
       fromX: z.number(),
       fromY: z.number(),
@@ -342,6 +385,7 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
       toY: z.number(),
       button: buttonSchema,
       steps: z.number().int().min(1).max(60).default(12),
+      modifiers: modifiersSchema,
       coordSpace: coordSpaceSchema,
       captureId: z.string().optional(),
     },
@@ -356,19 +400,26 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
           toY: to.y,
           button: args.button,
           steps: args.steps,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
         });
-        return { ok: true, from, to };
+        return {
+          ok: true,
+          from,
+          to,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
+        };
       }),
   );
 
   server.tool(
     "mouse_scroll",
-    "Scroll vertically (deltaY) and/or horizontally (deltaX). Positive deltaY scrolls up; negative scrolls down (120 per wheel notch on Windows).",
+    "Scroll vertically (deltaY) and/or horizontally (deltaX), optionally holding modifier keys (e.g. Ctrl+scroll to zoom). Positive deltaY scrolls up; negative scrolls down (120 per wheel notch on Windows).",
     {
       deltaX: z.number().int().default(0),
       deltaY: z.number().int().default(0),
       x: z.number().optional(),
       y: z.number().optional(),
+      modifiers: modifiersSchema,
       coordSpace: coordSpaceSchema,
       captureId: z.string().optional(),
     },
@@ -383,8 +434,15 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
           y: pt?.y,
           deltaX: args.deltaX,
           deltaY: args.deltaY,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
         });
-        return { ok: true, physical: pt, deltaX: args.deltaX, deltaY: args.deltaY };
+        return {
+          ok: true,
+          physical: pt,
+          deltaX: args.deltaX,
+          deltaY: args.deltaY,
+          ...(args.modifiers && args.modifiers.length > 0 ? { modifiers: args.modifiers } : {}),
+        };
       }),
   );
 
@@ -753,6 +811,111 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
             });
           }
           await new Promise((r) => setTimeout(r, Math.min(args.intervalMs, remaining)));
+        }
+      }),
+  );
+
+  server.tool(
+    "wait_for_screen_change",
+    "Poll a screen/window/region until visual pixels change beyond threshold (mode='change') or settle continuously for stableMs (mode='stable'). Ideal for Canvas rendering, animations, or progress bars without UIA/OCR changes.",
+    {
+      mode: z.enum(["change", "stable"]).default("change").describe("'change' waits until frame differs from initial baseline; 'stable' waits until consecutive frames stay below threshold for stableMs."),
+      hwnd: z.string().optional(),
+      activeWindowOnly: z.boolean().default(true),
+      monitorIndex: z.number().int().min(0).optional(),
+      region: z
+        .object({
+          x: z.number().int(),
+          y: z.number().int(),
+          width: z.number().int().positive().max(8192),
+          height: z.number().int().positive().max(8192),
+        })
+        .optional(),
+      threshold: z.number().min(0.001).max(1.0).default(0.01).describe("Fraction of sampled pixels that must differ to count as a change (default 0.01 = 1%)."),
+      pixelDelta: z.number().int().min(1).max(255).default(12).describe("Minimum RGB channel delta (1..255) for a pixel to count as changed."),
+      stableMs: z.number().int().min(100).max(30000).default(1000).describe("Duration of continuous stability required when mode='stable'."),
+      timeoutMs: z.number().int().min(100).max(60000).default(10000),
+      intervalMs: z.number().int().min(50).max(5000).default(300),
+    },
+    async (args) =>
+      runRead("wait_for_screen_change", args as Record<string, unknown>, async () => {
+        if (!driver.sampleScreenGrid) {
+          throw new Error("Current driver does not support wait_for_screen_change");
+        }
+        if (config.computerUseGuardCapture) {
+          await assertWindowGuard(args.hwnd);
+        }
+        const sampleOpts = {
+          hwnd: args.hwnd,
+          activeWindowOnly:
+            args.region || args.monitorIndex !== undefined ? false : args.activeWindowOnly,
+          monitorIndex: args.monitorIndex,
+          region: args.region,
+          gridWidth: 96,
+          gridHeight: 54,
+        };
+
+        const start = Date.now();
+        const deadline = start + args.timeoutMs;
+        const baseline = await driver.sampleScreenGrid(sampleOpts);
+        let prev = baseline;
+        let stableSince = Date.now();
+        let polls = 1;
+        let lastDiff = { changedRatio: 0, meanDelta: 0 };
+
+        while (true) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            return jsonResult({
+              matched: false,
+              timedOut: true,
+              mode: args.mode,
+              elapsedMs: Date.now() - start,
+              polls,
+              changedRatio: lastDiff.changedRatio,
+              meanDelta: lastDiff.meanDelta,
+              originalBounds: prev.originalBounds,
+            });
+          }
+          await new Promise((r) => setTimeout(r, Math.min(args.intervalMs, remaining)));
+
+          const cur = await driver.sampleScreenGrid(sampleOpts);
+          polls++;
+          const now = Date.now();
+
+          if (args.mode === "change") {
+            lastDiff = computeGridDiff(baseline.pixelsBase64, cur.pixelsBase64, args.pixelDelta);
+            prev = cur;
+            if (lastDiff.changedRatio >= args.threshold) {
+              return jsonResult({
+                matched: true,
+                timedOut: false,
+                mode: args.mode,
+                elapsedMs: now - start,
+                polls,
+                changedRatio: lastDiff.changedRatio,
+                meanDelta: lastDiff.meanDelta,
+                originalBounds: cur.originalBounds,
+              });
+            }
+          } else {
+            lastDiff = computeGridDiff(prev.pixelsBase64, cur.pixelsBase64, args.pixelDelta);
+            prev = cur;
+            if (lastDiff.changedRatio >= args.threshold) {
+              stableSince = now;
+            } else if (now - stableSince >= args.stableMs) {
+              return jsonResult({
+                matched: true,
+                timedOut: false,
+                mode: args.mode,
+                elapsedMs: now - start,
+                polls,
+                changedRatio: lastDiff.changedRatio,
+                meanDelta: lastDiff.meanDelta,
+                originalBounds: cur.originalBounds,
+              });
+            }
+          }
         }
       }),
   );

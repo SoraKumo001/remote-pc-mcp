@@ -11,6 +11,10 @@ import type {
   MouseClickOptions,
   MouseDragOptions,
   MouseScrollOptions,
+  ProcessImageFileOptions,
+  ProcessImageFileResult,
+  ScreenGridOptions,
+  ScreenGridResult,
   ScreenInfo,
   ScreenOcrOptions,
   ScreenOcrResult,
@@ -235,6 +239,7 @@ export class WindowsComputerDriver implements ComputerDriver {
       y: opts.y,
       button: opts.button,
       clicks: opts.clicks,
+      ...(opts.modifiers && opts.modifiers.length > 0 ? { modifiers: opts.modifiers } : {}),
     });
   }
 
@@ -246,6 +251,7 @@ export class WindowsComputerDriver implements ComputerDriver {
       toY: opts.toY,
       button: opts.button,
       steps: opts.steps ?? 12,
+      ...(opts.modifiers && opts.modifiers.length > 0 ? { modifiers: opts.modifiers } : {}),
     });
   }
 
@@ -255,6 +261,7 @@ export class WindowsComputerDriver implements ComputerDriver {
       y: opts.y,
       deltaX: opts.deltaX,
       deltaY: opts.deltaY,
+      ...(opts.modifiers && opts.modifiers.length > 0 ? { modifiers: opts.modifiers } : {}),
     });
   }
 
@@ -315,6 +322,14 @@ export class WindowsComputerDriver implements ComputerDriver {
 
   async ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult> {
     return this.call<ScreenOcrResult>("screen_ocr", opts as Record<string, unknown>, 30000);
+  }
+
+  async sampleScreenGrid(opts: ScreenGridOptions): Promise<ScreenGridResult> {
+    return this.call<ScreenGridResult>("sample_screen_grid", opts as Record<string, unknown>, 15000);
+  }
+
+  async processImageFile(opts: ProcessImageFileOptions): Promise<ProcessImageFileResult> {
+    return this.call<ProcessImageFileResult>("process_image_file", opts as unknown as Record<string, unknown>, 20000);
   }
 
   async launchApp(command: string, args: string[]): Promise<{ pid?: number }> {

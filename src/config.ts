@@ -42,6 +42,7 @@ export interface AppConfig {
   enableDesktopCommander: boolean;
   desktopCommanderCmd: string;
   desktopCommanderArgs: string[];
+  desktopCommanderDenyTools: Set<string>;
 
   // Computer Use options
   computerUseMaxWidth: number;
@@ -155,6 +156,9 @@ export function loadConfig(): AppConfig {
   const computerUseAllowedUrlHosts = new Set(
     parseLowerList(process.env.COMPUTER_USE_ALLOWED_URL_HOSTS),
   );
+  const desktopCommanderDenyTools = new Set(
+    parseLowerList(process.env.DESKTOP_COMMANDER_DENY_TOOLS),
+  );
 
   return {
     listenHost,
@@ -197,6 +201,7 @@ export function loadConfig(): AppConfig {
       .split(",")
       .map((a) => a.trim())
       .filter(Boolean),
+    desktopCommanderDenyTools,
 
     computerUseMaxWidth: envInt("COMPUTER_USE_MAX_WIDTH", 1280),
     computerUseDefaultFormat,

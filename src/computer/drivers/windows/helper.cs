@@ -308,6 +308,35 @@ internal static class Win32Helper
         }
     }
 
+    public static void WithModifiers(ushort[] vks, bool[] extendedFlags, Action action)
+    {
+        if (vks == null || vks.Length == 0)
+        {
+            action();
+            return;
+        }
+        var pressed = new List<int>();
+        try
+        {
+            for (int i = 0; i < vks.Length; i++)
+            {
+                SendVk(vks[i], extendedFlags[i], false);
+                pressed.Add(i);
+                Thread.Sleep(15);
+            }
+            action();
+        }
+        finally
+        {
+            Thread.Sleep(15);
+            for (int j = pressed.Count - 1; j >= 0; j--)
+            {
+                int idx = pressed[j];
+                SendVk(vks[idx], extendedFlags[idx], true);
+            }
+        }
+    }
+
     public static List<Dictionary<string, object>> ListWindows()
     {
         var list = new List<Dictionary<string, object>>();
@@ -1482,6 +1511,224 @@ internal static class Program
         return target;
     }
 
+    private static void ExtractModifiers(Dictionary<string, object> p, out ushort[] vks, out bool[] exts)
+    {
+        var vkList = new List<ushort>();
+        var extList = new List<bool>();
+        var modsObj = p != null && p.ContainsKey("modifiers") ? p["modifiers"] as System.Collections.ArrayList : null;
+        if (modsObj != null)
+        {
+            foreach (var mo in modsObj)
+            {
+                string raw = (Convert.ToString(mo) ?? "").Trim().ToLowerInvariant();
+                if (raw != "ctrl" && raw != "control" && raw != "alt" && raw != "option" && raw != "shift" && raw != "win" && raw != "meta" && raw != "super" && raw != "cmd")
+                    throw new InvalidOperationException("Unsupported modifier key: '" + raw + "'");
+                ushort vk;
+                bool ext;
+                if (TryGetVk(raw, out vk, out ext))
+                {
+                    if (!vkList.Contains(vk))
+                    {
+                        vkList.Add(vk);
+                        extList.Add(ext);
+                    }
+                }
+            }
+        }
+        vks = vkList.ToArray();
+        exts = extList.ToArray();
+    }
+
+    private static Dictionary<string, object> SampleScreenGrid(Dictionary<string, object> p)
+    {
+        Win32Helper.AssertDesktopAccessible();
+        var screens = Screen.AllScreens;
+        int srcX, srcY, srcW, srcH;
+
+        if (p != null && p.ContainsKey("region") && p["region"] is Dictionary<string, object>)
+        {
+            var r = (Dictionary<string, object>)p["region"];
+            srcX = GetInt(r, "x", 0);
+            srcY = GetInt(r, "y", 0);
+            srcW = GetInt(r, "width", 0);
+            srcH = GetInt(r, "height", 0);
+        }
+        else if (GetBool(p, "activeWindowOnly", false) || !string.IsNullOrEmpty(GetStr(p, "hwnd", "")))
+        {
+            IntPtr hWnd;
+            string hwndArg = GetStr(p, "hwnd", "");
+            if (!string.IsNullOrEmpty(hwndArg))
+                hWnd = new IntPtr(Convert.ToInt64(hwndArg, 16));
+            else
+                hWnd = Win32Helper.GetForegroundWindow();
+            Win32Helper.RECT wr;
+            if (hWnd == IntPtr.Zero || !Win32Helper.GetWindowRect(hWnd, out wr))
+                throw new InvalidOperationException("Target window bounds unavailable");
+            srcX = wr.Left;
+            srcY = wr.Top;
+            srcW = wr.Right - wr.Left;
+            srcH = wr.Bottom - wr.Top;
+        }
+        else if (p != null && p.ContainsKey("monitorIndex") && p["monitorIndex"] != null)
+        {
+            int idx = GetInt(p, "monitorIndex", 0);
+            if (idx < 0 || idx >= screens.Length)
+                throw new ArgumentOutOfRangeException("monitorIndex");
+            var b = screens[idx].Bounds;
+            srcX = b.X; srcY = b.Y; srcW = b.Width; srcH = b.Height;
+        }
+        else
+        {
+            srcX = Win32Helper.GetSystemMetrics(Win32Helper.SM_XVIRTUALSCREEN);
+            srcY = Win32Helper.GetSystemMetrics(Win32Helper.SM_YVIRTUALSCREEN);
+            srcW = Win32Helper.GetSystemMetrics(Win32Helper.SM_CXVIRTUALSCREEN);
+            srcH = Win32Helper.GetSystemMetrics(Win32Helper.SM_CYVIRTUALSCREEN);
+        }
+
+        if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384)
+            throw new InvalidOperationException("Invalid capture bounds: " + srcW + "x" + srcH);
+
+        int gridW = Math.Max(16, Math.Min(256, GetInt(p, "gridWidth", 96)));
+        int gridH = Math.Max(16, Math.Min(256, GetInt(p, "gridHeight", 54)));
+
+        using (var bmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb))
+        using (var gfx = Graphics.FromImage(bmp))
+        using (var small = new Bitmap(gridW, gridH, PixelFormat.Format24bppRgb))
+        using (var sg = Graphics.FromImage(small))
+        {
+            gfx.CopyFromScreen(srcX, srcY, 0, 0, new System.Drawing.Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+            sg.InterpolationMode = InterpolationMode.Bilinear;
+            sg.DrawImage(bmp, 0, 0, gridW, gridH);
+
+            var rect = new Rectangle(0, 0, gridW, gridH);
+            var data = small.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte[] pixels = new byte[gridW * gridH * 3];
+            try
+            {
+                int rowBytes = gridW * 3;
+                for (int y = 0; y < gridH; y++)
+                {
+                    IntPtr rowPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                    Marshal.Copy(rowPtr, pixels, y * rowBytes, rowBytes);
+                }
+            }
+            finally
+            {
+                small.UnlockBits(data);
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "width", gridW },
+                { "height", gridH },
+                { "pixelsBase64", Convert.ToBase64String(pixels) },
+                { "originalBounds", new Dictionary<string, object> { { "x", srcX }, { "y", srcY }, { "width", srcW }, { "height", srcH } } }
+            };
+        }
+    }
+
+    private static Dictionary<string, object> ProcessImageFile(Dictionary<string, object> p)
+    {
+        string filePath = GetStr(p, "filePath", "");
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+            throw new FileNotFoundException("Image file not found", filePath);
+
+        int maxWidth = GetInt(p, "maxWidth", 0);
+        string format = GetStr(p, "format", "original").Trim().ToLowerInvariant();
+        long quality = Math.Max(10, Math.Min(100, GetInt(p, "jpegQuality", 80)));
+
+        byte[] rawBytes = File.ReadAllBytes(filePath);
+        using (var srcMs = new MemoryStream(rawBytes))
+        using (var img = Image.FromStream(srcMs))
+        {
+            int origW = img.Width;
+            int origH = img.Height;
+            int cropX = 0, cropY = 0, cropW = origW, cropH = origH;
+
+            if (p != null && p.ContainsKey("region") && p["region"] is Dictionary<string, object>)
+            {
+                var r = (Dictionary<string, object>)p["region"];
+                int rx = GetInt(r, "x", 0);
+                int ry = GetInt(r, "y", 0);
+                int rw = GetInt(r, "width", origW);
+                int rh = GetInt(r, "height", origH);
+                int x0 = Math.Max(0, Math.Min(origW, rx));
+                int y0 = Math.Max(0, Math.Min(origH, ry));
+                int x1 = Math.Max(0, Math.Min(origW, rx + rw));
+                int y1 = Math.Max(0, Math.Min(origH, ry + rh));
+                cropX = x0;
+                cropY = y0;
+                cropW = x1 - x0;
+                cropH = y1 - y0;
+                if (cropW <= 0 || cropH <= 0)
+                    throw new InvalidOperationException("Crop region is outside image bounds (" + origW + "x" + origH + ")");
+            }
+
+            int outW = cropW;
+            int outH = cropH;
+            if (maxWidth > 0 && cropW > maxWidth)
+            {
+                double ratio = maxWidth / (double)cropW;
+                outW = maxWidth;
+                outH = Math.Max(1, (int)Math.Round(cropH * ratio));
+            }
+
+            string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            bool useJpeg = format == "jpeg" || (format == "original" && (ext == ".jpg" || ext == ".jpeg"));
+
+            using (var outBmp = new Bitmap(outW, outH, useJpeg ? PixelFormat.Format24bppRgb : PixelFormat.Format32bppArgb))
+            using (var g = Graphics.FromImage(outBmp))
+            {
+                if (useJpeg) g.Clear(Color.White);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.DrawImage(
+                    img,
+                    new Rectangle(0, 0, outW, outH),
+                    new Rectangle(cropX, cropY, cropW, cropH),
+                    GraphicsUnit.Pixel);
+
+                using (var outMs = new MemoryStream())
+                {
+                    string mimeType;
+                    if (useJpeg)
+                    {
+                        ImageCodecInfo codec = null;
+                        foreach (var enc in ImageCodecInfo.GetImageEncoders())
+                        {
+                            if (enc.MimeType == "image/jpeg") { codec = enc; break; }
+                        }
+                        using (var ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                            outBmp.Save(outMs, codec, ep);
+                        }
+                        mimeType = "image/jpeg";
+                    }
+                    else
+                    {
+                        outBmp.Save(outMs, ImageFormat.Png);
+                        mimeType = "image/png";
+                    }
+
+                    byte[] encoded = outMs.ToArray();
+                    return new Dictionary<string, object>
+                    {
+                        { "mimeType", mimeType },
+                        { "dataBase64", Convert.ToBase64String(encoded) },
+                        { "originalWidth", origW },
+                        { "originalHeight", origH },
+                        { "imageWidth", outW },
+                        { "imageHeight", outH },
+                        { "cropBounds", new Dictionary<string, object> { { "x", cropX }, { "y", cropY }, { "width", cropW }, { "height", cropH } } },
+                        { "sizeBytes", encoded.Length }
+                    };
+                }
+            }
+        }
+    }
+
     private static void WriteLine(object obj)
     {
         Console.Out.WriteLine(Json.Serialize(obj));
@@ -1531,21 +1778,51 @@ internal static class Program
                         break;
                     case "click":
                         Win32Helper.AssertDesktopAccessible();
-                        Win32Helper.ClickMouse(GetInt(p, "x", 0), GetInt(p, "y", 0), GetStr(p, "button", "left"), GetInt(p, "clicks", 1));
+                        {
+                            ushort[] modVks;
+                            bool[] modExts;
+                            ExtractModifiers(p, out modVks, out modExts);
+                            int cx = GetInt(p, "x", 0);
+                            int cy = GetInt(p, "y", 0);
+                            string btn = GetStr(p, "button", "left");
+                            int clk = GetInt(p, "clicks", 1);
+                            Win32Helper.WithModifiers(modVks, modExts, () => Win32Helper.ClickMouse(cx, cy, btn, clk));
+                        }
                         result = new Dictionary<string, object> { { "ok", true } };
                         break;
                     case "drag":
                         Win32Helper.AssertDesktopAccessible();
-                        Win32Helper.DragMouse(GetInt(p, "fromX", 0), GetInt(p, "fromY", 0), GetInt(p, "toX", 0), GetInt(p, "toY", 0), GetStr(p, "button", "left"), GetInt(p, "steps", 12));
+                        {
+                            ushort[] modVks;
+                            bool[] modExts;
+                            ExtractModifiers(p, out modVks, out modExts);
+                            int fx = GetInt(p, "fromX", 0);
+                            int fy = GetInt(p, "fromY", 0);
+                            int tx = GetInt(p, "toX", 0);
+                            int ty = GetInt(p, "toY", 0);
+                            string btn = GetStr(p, "button", "left");
+                            int st = GetInt(p, "steps", 12);
+                            Win32Helper.WithModifiers(modVks, modExts, () => Win32Helper.DragMouse(fx, fy, tx, ty, btn, st));
+                        }
                         result = new Dictionary<string, object> { { "ok", true } };
                         break;
                     case "scroll":
                         Win32Helper.AssertDesktopAccessible();
-                        if (p != null && p.ContainsKey("x") && p["x"] != null && p.ContainsKey("y") && p["y"] != null)
                         {
-                            Win32Helper.MoveMouse(GetInt(p, "x", 0), GetInt(p, "y", 0));
+                            ushort[] modVks;
+                            bool[] modExts;
+                            ExtractModifiers(p, out modVks, out modExts);
+                            bool hasPos = p != null && p.ContainsKey("x") && p["x"] != null && p.ContainsKey("y") && p["y"] != null;
+                            int sx = hasPos ? GetInt(p, "x", 0) : 0;
+                            int sy = hasPos ? GetInt(p, "y", 0) : 0;
+                            int dx = GetInt(p, "deltaX", 0);
+                            int dy = GetInt(p, "deltaY", 0);
+                            Win32Helper.WithModifiers(modVks, modExts, () =>
+                            {
+                                if (hasPos) Win32Helper.MoveMouse(sx, sy);
+                                Win32Helper.ScrollMouse(dx, dy);
+                            });
                         }
-                        Win32Helper.ScrollMouse(GetInt(p, "deltaX", 0), GetInt(p, "deltaY", 0));
                         result = new Dictionary<string, object> { { "ok", true } };
                         break;
                     case "type":
@@ -1624,6 +1901,12 @@ internal static class Program
                         break;
                     case "screen_ocr":
                         result = RunScreenOcr(p);
+                        break;
+                    case "sample_screen_grid":
+                        result = SampleScreenGrid(p);
+                        break;
+                    case "process_image_file":
+                        result = ProcessImageFile(p);
                         break;
                     case "exit":
                         WriteLine(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "result", new Dictionary<string, object> { { "ok", true } } } });

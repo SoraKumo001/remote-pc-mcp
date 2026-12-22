@@ -62,12 +62,14 @@ export interface ClipboardImageResult {
 }
 
 export type MouseButton = "left" | "right" | "middle";
+export type ModifierKey = "ctrl" | "alt" | "shift" | "win";
 
 export interface MouseClickOptions {
   x: number;
   y: number;
   button: MouseButton;
   clicks: number;
+  modifiers?: ModifierKey[];
 }
 
 export interface MouseDragOptions {
@@ -77,6 +79,7 @@ export interface MouseDragOptions {
   toY: number;
   button: MouseButton;
   steps?: number;
+  modifiers?: ModifierKey[];
 }
 
 export interface MouseScrollOptions {
@@ -84,6 +87,42 @@ export interface MouseScrollOptions {
   y?: number;
   deltaX: number;
   deltaY: number;
+  modifiers?: ModifierKey[];
+}
+
+export interface ScreenGridOptions {
+  hwnd?: string;
+  activeWindowOnly?: boolean;
+  monitorIndex?: number;
+  region?: Rect;
+  gridWidth?: number;
+  gridHeight?: number;
+}
+
+export interface ScreenGridResult {
+  width: number;
+  height: number;
+  pixelsBase64: string;
+  originalBounds: Rect;
+}
+
+export interface ProcessImageFileOptions {
+  filePath: string;
+  region?: Rect;
+  maxWidth?: number;
+  format?: "original" | "png" | "jpeg";
+  jpegQuality?: number;
+}
+
+export interface ProcessImageFileResult {
+  mimeType: "image/png" | "image/jpeg";
+  dataBase64: string;
+  originalWidth: number;
+  originalHeight: number;
+  imageWidth: number;
+  imageHeight: number;
+  cropBounds: Rect;
+  sizeBytes: number;
 }
 
 export interface WindowInfo {
@@ -224,6 +263,8 @@ export interface ComputerDriver {
   clickUiElement(opts: UiClickOptions): Promise<UiElementInfo>;
   setUiValue(opts: UiSetValueOptions): Promise<UiElementInfo>;
   ocrScreen(opts: ScreenOcrOptions): Promise<ScreenOcrResult>;
+  sampleScreenGrid?(opts: ScreenGridOptions): Promise<ScreenGridResult>;
+  processImageFile?(opts: ProcessImageFileOptions): Promise<ProcessImageFileResult>;
   launchApp?(command: string, args: string[]): Promise<{ pid?: number }>;
   openUrl?(url: string): Promise<void>;
 }

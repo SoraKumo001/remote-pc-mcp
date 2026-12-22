@@ -131,6 +131,7 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
   if (deps.config.enableDevTools) {
     registerDevTools(server, {
       config: deps.config,
+      driver: deps.driver,
       killSwitch: deps.killSwitch,
       audit: deps.audit,
       actor: deps.actor,
@@ -138,6 +139,66 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
       scopes: deps.scopes,
     });
   }
+
+  server.tool(
+    "server_policy",
+    "Inspect active Remote PC MCP capabilities, safety policy, allowlists (apps, URL hosts/schemes, window guards), and defaults without revealing secrets.",
+    {},
+    async () => {
+      if (!scopeSet.has("mcp:read") && !scopeSet.has("mcp:write")) {
+        const msg = "Insufficient scope: requires mcp:read";
+        deps.audit.log({
+          tool: "server_policy",
+          ok: false,
+          actor: deps.actor,
+          sessionId: deps.sessionId,
+          details: {},
+          error: msg,
+        });
+        return {
+          content: [{ type: "text" as const, text: `Error: ${msg}` }],
+          isError: true,
+        };
+      }
+      const policy = {
+        platform: process.platform,
+        readOnly: deps.config.computerUseReadOnly,
+        killSwitch: deps.killSwitch.check(),
+        features: {
+          computerUse: Boolean(deps.config.enableComputerUse && deps.driver),
+          devTools: deps.config.enableDevTools,
+          desktopCommander: Boolean(deps.config.enableDesktopCommander && deps.desktopBridge),
+          imageProcessing: Boolean(deps.driver?.processImageFile),
+          screenChangeWatch: Boolean(deps.driver?.sampleScreenGrid),
+        },
+        scopes: [...scopeSet],
+        allowedApps: [...deps.config.computerUseAllowedApps.keys()],
+        allowOpenUrl: deps.config.computerUseAllowOpenUrl,
+        allowedUrlSchemes: [...deps.config.computerUseAllowedUrlSchemes],
+        allowedUrlHosts: [...deps.config.computerUseAllowedUrlHosts],
+        blockedHotkeys: [...deps.config.computerUseBlockedHotkeys],
+        allowWindows: [...deps.config.computerUseAllowWindows],
+        denyWindows: [...deps.config.computerUseDenyWindows],
+        guardCapture: deps.config.computerUseGuardCapture,
+        desktopCommanderDenyTools: [...deps.config.desktopCommanderDenyTools],
+        captureDefaults: {
+          maxWidth: deps.config.computerUseMaxWidth,
+          format: deps.config.computerUseDefaultFormat,
+          jpegQuality: deps.config.computerUseJpegQuality,
+        },
+      };
+      deps.audit.log({
+        tool: "server_policy",
+        ok: true,
+        actor: deps.actor,
+        sessionId: deps.sessionId,
+        details: {},
+      });
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(policy, null, 2) }],
+      };
+    },
+  );
 
   // Merge optional Desktop Commander tools via ListTools / CallTool interception.
   const bridge = deps.desktopBridge;
@@ -155,11 +216,18 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
             extra,
           )) as { tools?: Tool[] })
         : { tools: [] };
-      const bridgeTools: Tool[] = bridge.getTools().map((t) => ({
-        name: `${prefix}${t.name}`,
-        description: trimDescription(t.description),
-        inputSchema: sanitizeSchema(t.inputSchema) as Tool["inputSchema"],
-      }));
+      const denyDc = deps.config.desktopCommanderDenyTools;
+      const bridgeTools: Tool[] = bridge
+        .getTools()
+        .filter((t) => {
+          const lower = t.name.toLowerCase();
+          return !denyDc.has(lower) && !denyDc.has(`${prefix}${lower}`);
+        })
+        .map((t) => ({
+          name: `${prefix}${t.name}`,
+          description: trimDescription(t.description),
+          inputSchema: sanitizeSchema(t.inputSchema) as Tool["inputSchema"],
+        }));
       return {
         tools: [...(base.tools ?? []), ...bridgeTools],
       };
@@ -169,6 +237,25 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
       const name = req.params.name;
       if (name.startsWith(prefix)) {
         const realName = name.slice(prefix.length);
+        const realLower = realName.toLowerCase();
+        if (
+          deps.config.desktopCommanderDenyTools.has(realLower) ||
+          deps.config.desktopCommanderDenyTools.has(`${prefix}${realLower}`)
+        ) {
+          const msg = `Tool '${name}' is disabled by DESKTOP_COMMANDER_DENY_TOOLS`;
+          deps.audit.log({
+            tool: name,
+            actor: deps.actor,
+            sessionId: deps.sessionId,
+            details: {},
+            ok: false,
+            error: msg,
+          });
+          return {
+            content: [{ type: "text", text: `Error: ${msg}` }],
+            isError: true,
+          } as CallToolResult;
+        }
         const args = (req.params.arguments ?? {}) as Record<string, unknown>;
         const auditBase = {
           tool: name,
