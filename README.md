@@ -96,6 +96,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-tasks.ps1 -PublicHost
 - `-ConfDir <パス>` — 設定・シークレット保存先（既定: `%USERPROFILE%\.config\remote-pc-mcp`）
 - `-ReadOnly` — 画面確認・読み取りのみ許可（操作系ツールを無効化）
 - `-DisableDesktopCommander` — Desktop Commander (`dc_*`) を無効化（既定は有効）
+- `-DesktopCommanderDenyTools <ツール名一覧>` — 非表示・ブロックする Desktop Commander ツールをカンマ区切りで指定（省略時は既存の `start-remote-pc-mcp.cmd` の設定を自動引き継ぎ、`""` 指定でクリア）
 
 > **重要**: 画面キャプチャと `SendInput` を動作させるため、タスクは必ず対話ログオン（`Interactive`）で登録されます。Session 0（サービス実行）では動作しません。
 

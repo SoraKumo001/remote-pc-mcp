@@ -7,7 +7,8 @@ param(
     [int]$Port = 8020,
     [string]$ConfDir = (Join-Path $env:USERPROFILE ".config\remote-pc-mcp"),
     [switch]$DisableDesktopCommander,
-    [switch]$ReadOnly
+    [switch]$ReadOnly,
+    [string]$DesktopCommanderDenyTools
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +39,25 @@ $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $dcFlag = if ($DisableDesktopCommander) { "false" } else { "true" }
 $roFlag = if ($ReadOnly) { "true" } else { "false" }
 
+# Preserve existing DESKTOP_COMMANDER_DENY_TOOLS on reinstall unless explicitly overridden
+# (pass -DesktopCommanderDenyTools "" to clear it).
+$dcDenyTools = ""
+if ($PSBoundParameters.ContainsKey("DesktopCommanderDenyTools")) {
+    $dcDenyTools = $DesktopCommanderDenyTools
+} elseif (Test-Path -LiteralPath $StartCmd) {
+    $denyMatch = Select-String -LiteralPath $StartCmd -Pattern '^\s*set\s+"?DESKTOP_COMMANDER_DENY_TOOLS=([^"\r\n]*)"?\s*$' | Select-Object -First 1
+    if ($denyMatch) {
+        $dcDenyTools = $denyMatch.Matches[0].Groups[1].Value
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace($env:DESKTOP_COMMANDER_DENY_TOOLS)) {
+    $dcDenyTools = $env:DESKTOP_COMMANDER_DENY_TOOLS
+}
+
+$dcDenyTools = (($dcDenyTools -split ",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }) -join ","
+if ($dcDenyTools -ne "" -and $dcDenyTools -notmatch '^[A-Za-z0-9_,-]+$') {
+    throw "DesktopCommanderDenyTools contains invalid characters (expected comma-separated tool names): '$dcDenyTools'"
+}
+
 $cmdLines = @(
     "@echo off",
     "set `"MCP_PROXY_HOST=127.0.0.1`"",
@@ -46,7 +66,12 @@ $cmdLines = @(
     "set `"MCP_PROXY_CONF=$ConfDir`"",
     "set `"ENABLE_COMPUTER_USE=true`"",
     "set `"COMPUTER_USE_READ_ONLY=$roFlag`"",
-    "set `"ENABLE_DESKTOP_COMMANDER=$dcFlag`"",
+    "set `"ENABLE_DESKTOP_COMMANDER=$dcFlag`""
+)
+if ($dcDenyTools -ne "") {
+    $cmdLines += "set `"DESKTOP_COMMANDER_DENY_TOOLS=$dcDenyTools`""
+}
+$cmdLines += @(
     "cd /d `"$RepoDir`"",
     "`"$Node`" `"$DistEntry`" >> `"$LogFile`" 2>&1"
 )
