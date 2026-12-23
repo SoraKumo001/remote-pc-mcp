@@ -8,6 +8,7 @@ import { OAuthService, readRequestBody, sendJson, BodyReadError } from "./auth/r
 import { ensureSecrets } from "./auth/secrets.js";
 import { OAuthStore } from "./auth/store.js";
 import { loadConfig, type AppConfig } from "./config.js";
+import { loadDotEnv } from "./env.js";
 import { CoordinateMapper } from "./computer/coords.js";
 import type { ComputerDriver } from "./computer/driver.js";
 import { WindowsComputerDriver } from "./computer/drivers/windows/index.js";
@@ -335,6 +336,12 @@ const isMain =
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").split("/").pop() ?? "");
 
 if (isMain && process.env.VITEST !== "true") {
+  const dotEnv = loadDotEnv();
+  if (dotEnv.loaded) {
+    console.log(
+      `[init] loaded ${dotEnv.appliedKeys.length} env var(s) from ${dotEnv.path} (${dotEnv.skippedKeys.length} kept from existing env)`,
+    );
+  }
   const config = loadConfig();
   const app = await createApp(config);
 
