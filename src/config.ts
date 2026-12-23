@@ -273,7 +273,7 @@ export function loadConfig(): AppConfig {
   );
 
   const jobRunner: JobRunnerConfig = {
-    enableJobs: envBool("ENABLE_JOB_RUNNER", false),
+    enableJobs: envBool("ENABLE_JOB_RUNNER", jobBackends.size > 0),
     jobsReadOnly: envBool("JOB_RUNNER_READ_ONLY", false),
     maxConcurrentJobs: Math.min(16, Math.max(1, envInt("JOB_RUNNER_MAX_CONCURRENT", 2))),
     maxArtifactBytes: Math.max(1024, envInt("JOB_RUNNER_MAX_ARTIFACT_BYTES", 64 * 1024 * 1024)),

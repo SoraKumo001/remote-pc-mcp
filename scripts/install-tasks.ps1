@@ -8,7 +8,10 @@ param(
     [string]$ConfDir = (Join-Path $env:USERPROFILE ".config\remote-pc-mcp"),
     [switch]$DisableDesktopCommander,
     [switch]$ReadOnly,
-    [string]$DesktopCommanderDenyTools
+    [string]$DesktopCommanderDenyTools,
+    [string]$EnableJobRunner,
+    [string]$JobBackends,
+    [string[]]$JobEnv
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,6 +61,152 @@ if ($dcDenyTools -ne "" -and $dcDenyTools -notmatch '^[A-Za-z0-9_,-]+$') {
     throw "DesktopCommanderDenyTools contains invalid characters (expected comma-separated tool names): '$dcDenyTools'"
 }
 
+# Preserve and configure JobRunner environment variables (ENABLE_JOB_RUNNER,
+# JOB_RUNNER_*, JOB_BACKENDS, JOB_BACKEND_*).
+$jobKeyPattern = '^(ENABLE_JOB_RUNNER|JOB_RUNNER_[A-Z0-9_]+|JOB_BACKENDS|JOB_BACKEND_[A-Z0-9_]+)$'
+$jobVars = @{}
+
+function Assert-SafeCmdValue {
+    param(
+        [string]$Name,
+        [string]$Value
+    )
+    if ($Value -match '[&|%"^<>\r\n!]') {
+        throw "$Name contains unsafe cmd metacharacters: '$Value'"
+    }
+    if ($Value -match '[^\x20-\x7E]') {
+        throw "$Name contains non-ASCII characters (start-remote-pc-mcp.cmd uses ASCII encoding): '$Value'"
+    }
+}
+
+function Normalize-BoolString {
+    param(
+        [string]$Name,
+        [string]$Value
+    )
+    switch ($Value.Trim().ToLowerInvariant()) {
+        { $_ -in @("1", "true", "yes", "on") } { return "true" }
+        { $_ -in @("0", "false", "no", "off") } { return "false" }
+        default { throw "$Name must be a boolean (true/false): '$Value'" }
+    }
+}
+
+function Normalize-JobBackends {
+    param([string]$Value)
+    $seen = @{}
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($part in ($Value -split ",")) {
+        $trimmed = $part.Trim()
+        if ($trimmed -eq "") { continue }
+        if ($trimmed -notmatch '^[A-Za-z0-9_-]+$') {
+            throw "JobBackends contains invalid backend ID: '$trimmed'"
+        }
+        $lower = $trimmed.ToLowerInvariant()
+        if (-not $seen.ContainsKey($lower)) {
+            $seen[$lower] = $true
+            $list.Add($trimmed)
+        }
+    }
+    return ($list -join ",")
+}
+
+# 1. Load existing JobRunner variables from start-remote-pc-mcp.cmd.
+if (Test-Path -LiteralPath $StartCmd) {
+    $jobMatches = Select-String -LiteralPath $StartCmd -Pattern '^\s*set\s+"?(ENABLE_JOB_RUNNER|JOB_RUNNER_[A-Z0-9_]+|JOB_BACKENDS|JOB_BACKEND_[A-Z0-9_]+)=([^"\r\n]*)"?\s*$'
+    foreach ($m in $jobMatches) {
+        $k = $m.Matches[0].Groups[1].Value.ToUpperInvariant()
+        $v = $m.Matches[0].Groups[2].Value
+        if ($v -ne "") {
+            $jobVars[$k] = $v
+        }
+    }
+}
+
+# 2. Import missing JobRunner variables from the current environment.
+foreach ($envItem in (Get-ChildItem Env:)) {
+    $k = $envItem.Name.ToUpperInvariant()
+    if ($k -match $jobKeyPattern -and -not $jobVars.ContainsKey($k) -and -not [string]::IsNullOrWhiteSpace($envItem.Value)) {
+        $jobVars[$k] = $envItem.Value
+    }
+}
+
+# 3. Apply explicit parameter overrides (pass "" to clear).
+if ($PSBoundParameters.ContainsKey("EnableJobRunner")) {
+    if ([string]::IsNullOrWhiteSpace($EnableJobRunner)) {
+        $jobVars.Remove("ENABLE_JOB_RUNNER")
+    } else {
+        $jobVars["ENABLE_JOB_RUNNER"] = (Normalize-BoolString -Name "EnableJobRunner" -Value $EnableJobRunner)
+    }
+}
+
+if ($PSBoundParameters.ContainsKey("JobBackends")) {
+    $normalizedBackends = Normalize-JobBackends -Value $JobBackends
+    if ($normalizedBackends -eq "") {
+        $jobVars.Remove("JOB_BACKENDS")
+        foreach ($bk in @($jobVars.Keys | Where-Object { $_ -like "JOB_BACKEND_*" })) {
+            $jobVars.Remove($bk)
+        }
+    } else {
+        $jobVars["JOB_BACKENDS"] = $normalizedBackends
+    }
+}
+
+if ($PSBoundParameters.ContainsKey("JobEnv")) {
+    foreach ($entry in $JobEnv) {
+        $eq = $entry.IndexOf("=")
+        if ($eq -le 0) {
+            throw "JobEnv entry must be KEY=VALUE (or KEY= to remove): '$entry'"
+        }
+        $k = $entry.Substring(0, $eq).Trim().ToUpperInvariant()
+        $v = $entry.Substring($eq + 1)
+        if ($k -notmatch $jobKeyPattern) {
+            throw "JobEnv key is not a valid JobRunner variable: '$k'"
+        }
+        if ($v -eq "") {
+            $jobVars.Remove($k)
+        } elseif ($k -eq "ENABLE_JOB_RUNNER") {
+            $jobVars[$k] = (Normalize-BoolString -Name $k -Value $v)
+        } elseif ($k -eq "JOB_BACKENDS") {
+            $nb = Normalize-JobBackends -Value $v
+            if ($nb -eq "") {
+                $jobVars.Remove($k)
+            } else {
+                $jobVars[$k] = $nb
+            }
+        } else {
+            $jobVars[$k] = $v
+        }
+    }
+}
+
+# 4. Final normalization & safety validation.
+if ($jobVars.ContainsKey("ENABLE_JOB_RUNNER")) {
+    $jobVars["ENABLE_JOB_RUNNER"] = (Normalize-BoolString -Name "ENABLE_JOB_RUNNER" -Value $jobVars["ENABLE_JOB_RUNNER"])
+}
+if ($jobVars.ContainsKey("JOB_BACKENDS")) {
+    $nb = Normalize-JobBackends -Value $jobVars["JOB_BACKENDS"]
+    if ($nb -eq "") {
+        $jobVars.Remove("JOB_BACKENDS")
+    } else {
+        $jobVars["JOB_BACKENDS"] = $nb
+        foreach ($id in ($nb -split ",")) {
+            $envId = ($id.ToUpperInvariant() -replace '[^A-Z0-9]+', '_')
+            if (-not $jobVars.ContainsKey("JOB_BACKEND_${envId}_KIND")) {
+                Write-Warning "JOB_BACKENDS includes '$id', but JOB_BACKEND_${envId}_KIND is not set."
+            }
+        }
+    }
+}
+foreach ($k in @($jobVars.Keys)) {
+    Assert-SafeCmdValue -Name $k -Value $jobVars[$k]
+}
+
+$jobOrderedKeys = New-Object System.Collections.Generic.List[string]
+if ($jobVars.ContainsKey("ENABLE_JOB_RUNNER")) { $jobOrderedKeys.Add("ENABLE_JOB_RUNNER") }
+foreach ($k in ($jobVars.Keys | Where-Object { $_ -like "JOB_RUNNER_*" } | Sort-Object)) { $jobOrderedKeys.Add($k) }
+if ($jobVars.ContainsKey("JOB_BACKENDS")) { $jobOrderedKeys.Add("JOB_BACKENDS") }
+foreach ($k in ($jobVars.Keys | Where-Object { $_ -like "JOB_BACKEND_*" } | Sort-Object)) { $jobOrderedKeys.Add($k) }
+
 $cmdLines = @(
     "@echo off",
     "set `"MCP_PROXY_HOST=127.0.0.1`"",
@@ -70,6 +219,9 @@ $cmdLines = @(
 )
 if ($dcDenyTools -ne "") {
     $cmdLines += "set `"DESKTOP_COMMANDER_DENY_TOOLS=$dcDenyTools`""
+}
+foreach ($k in $jobOrderedKeys) {
+    $cmdLines += "set `"$k=$($jobVars[$k])`""
 }
 $cmdLines += @(
     "cd /d `"$RepoDir`"",
@@ -103,6 +255,9 @@ try {
     $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 5
     Write-Host "OK: remote-pc-mcp is running ($($resp.Content)) on http://127.0.0.1:$Port"
     Write-Host "Next: tailscale funnel --bg $Port"
+    $backendSummary = if ($jobVars.ContainsKey("JOB_BACKENDS")) { $jobVars["JOB_BACKENDS"] } else { "(none)" }
+    $jrFlagSummary = if ($jobVars.ContainsKey("ENABLE_JOB_RUNNER")) { $jobVars["ENABLE_JOB_RUNNER"] } else { "auto" }
+    Write-Host "JobRunner: ENABLE_JOB_RUNNER=$jrFlagSummary, JOB_BACKENDS=$backendSummary"
     Write-Host "owner_code path: $(Join-Path $ConfDir 'owner_code')"
 } catch {
     Write-Warning "Task started, but healthz check failed yet. Check log: $LogFile"

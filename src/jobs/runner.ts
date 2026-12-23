@@ -46,6 +46,7 @@ export class JobRunner {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly adapters: Record<string, JobAdapter>;
+  private readonly historyFile: string;
 
   constructor(
     private readonly config: AppConfig,
@@ -57,6 +58,38 @@ export class JobRunner {
       cli: new LocalCliJobAdapter(),
       http: new HttpJobAdapter(),
     };
+    this.historyFile = path.join(config.confDir, "jobs_history.json");
+    this.loadPersistedHistory();
+  }
+
+  private loadPersistedHistory(): void {
+    try {
+      if (!fs.existsSync(this.historyFile)) return;
+      const raw = JSON.parse(fs.readFileSync(this.historyFile, "utf8")) as JobRecord[];
+      if (!Array.isArray(raw)) return;
+      for (const rec of raw.slice(-200)) {
+        if (!rec || typeof rec.jobId !== "string") continue;
+        if (rec.state === "queued" || rec.state === "running") {
+          rec.state = "cancelled";
+          rec.error = rec.error ?? "Interrupted by server restart";
+        }
+        this.jobs.set(rec.jobId, rec);
+      }
+    } catch {
+      // ignore corrupted or unreadable history file
+    }
+  }
+
+  private persistHistory(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.historyFile), { recursive: true });
+      const entries = [...this.jobs.values()].slice(-200);
+      const tmp = `${this.historyFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(entries, null, 2), "utf8");
+      fs.renameSync(tmp, this.historyFile);
+    } catch {
+      // never fail job execution due to persistence errors
+    }
   }
 
   listPolicies() {
@@ -197,6 +230,7 @@ export class JobRunner {
       artifacts: [],
     };
     this.jobs.set(jobId, record);
+    this.persistHistory();
 
     const ac = new AbortController();
     this.controllers.set(jobId, ac);
@@ -213,6 +247,7 @@ export class JobRunner {
         record.state = "succeeded";
         record.progress = 100;
       }
+      this.persistHistory();
       this.audit.log({
         tool: "job_submit",
         ok: true,
@@ -225,6 +260,7 @@ export class JobRunner {
       record.state = ac.signal.aborted ? "cancelled" : "failed";
       record.error = err instanceof Error ? err.message : String(err);
       record.updatedAt = new Date().toISOString();
+      this.persistHistory();
       this.audit.log({
         tool: "job_submit",
         ok: false,
@@ -278,8 +314,10 @@ export class JobRunner {
         if (st.done) {
           record.state = st.failed ? "failed" : "succeeded";
           record.error = st.error;
+          this.persistHistory();
           break;
         }
+        this.persistHistory();
       } finally {
         clearTimeout(t);
       }
@@ -304,13 +342,18 @@ export class JobRunner {
     }
     if (jobId) {
       const ac = this.controllers.get(jobId);
-      if (cancelRunning && ac) ac.abort();
       const rec = this.jobs.get(jobId);
+      if (cancelRunning && ac) ac.abort();
+      if (cancelRunning && rec) {
+        const adapter = this.adapters[rec.kind];
+        await adapter?.cancel?.(this.getBackend(rec.backendId), rec).catch(() => {});
+      }
       if (rec && (rec.state === "queued" || rec.state === "running")) {
         rec.state = "cancelled";
         rec.updatedAt = new Date().toISOString();
       }
       this.jobs.delete(jobId);
+      this.persistHistory();
       this.audit.log({ tool: "job_cleanup", ok: true, actor, sessionId, details: { jobId, cancelRunning } });
       return { removed: rec ? 1 : 0 };
     }
@@ -319,6 +362,13 @@ export class JobRunner {
     if (cancelRunning) {
       for (const [id, ac] of this.controllers.entries()) {
         ac.abort();
+        const rec = this.jobs.get(id);
+        if (rec) {
+          const backend = this.config.jobRunner.backends.get(rec.backendId);
+          if (backend) {
+            await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
+          }
+        }
         cancelled++;
         this.controllers.delete(id);
       }
@@ -327,6 +377,7 @@ export class JobRunner {
       .filter(([, r]) => r.state !== "queued" && r.state !== "running")
       .map(([id]) => id);
     for (const id of finishedIds) this.jobs.delete(id);
+    this.persistHistory();
     this.audit.log({
       tool: "job_cleanup",
       ok: true,
@@ -341,6 +392,13 @@ export class JobRunner {
     let cancelled = 0;
     for (const [id, ac] of this.controllers.entries()) {
       ac.abort();
+      const rec = this.jobs.get(id);
+      if (rec) {
+        const backend = this.config.jobRunner.backends.get(rec.backendId);
+        if (backend) {
+          await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
+        }
+      }
       cancelled++;
       this.controllers.delete(id);
     }
@@ -350,6 +408,9 @@ export class JobRunner {
         rec.state = "cancelled";
         rec.updatedAt = new Date().toISOString();
       }
+    }
+    if (totalJobs > 0 || fs.existsSync(this.historyFile)) {
+      this.persistHistory();
     }
     this.jobs.clear();
     this.audit.log({

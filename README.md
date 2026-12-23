@@ -22,6 +22,9 @@ Tailscale Funnel 経由で安全に HTTPS 公開でき、Gemini などの MCP �
   - 画面ロック / 非対話セッション（Session 0）検出
   - Failsafe（カーソル画面左上）・`STOP` ファイル・危険ホットキーブロック・監査ログ（`audit.jsonl`、本文マスク＆ローテーション対応）
 - **Desktop Commander 統合**（既定 ON：`dc_*` ツールとしてファイル読み書き・シェル実行を提供。`ENABLE_DESKTOP_COMMANDER=false` で無効化、`DESKTOP_COMMANDER_DENY_TOOLS` で個別ツールの非表示・ブロックが可能、`KillSwitch` / Read-Only / スコープ / 監査ログの保護対象）
+- **汎用ジョブランナー（`JobRunner`、既定: `JOB_BACKENDS` が 1 件以上設定されている場合に自動有効、`ENABLE_JOB_RUNNER` で明示切替可）**
+  - `comfyui` / `cli` / `http` の複数バックエンドを統一ツール（`job_*`）で制御
+  - `realpath` ベースのパス境界チェック、URL スキーム／ホスト許可リスト・リンクローカル（`169.254.169.254`）SSRF 遮断、`KillSwitch` / Read-Only / ペイロードハッシュ監査ログ、`jobs_history.json` による履歴永続化とプロセスツリー終了に対応
 
 ---
 
@@ -97,6 +100,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-tasks.ps1 -PublicHost
 - `-ReadOnly` — 画面確認・読み取りのみ許可（操作系ツールを無効化）
 - `-DisableDesktopCommander` — Desktop Commander (`dc_*`) を無効化（既定は有効）
 - `-DesktopCommanderDenyTools <ツール名一覧>` — 非表示・ブロックする Desktop Commander ツールをカンマ区切りで指定（省略時は既存の `start-remote-pc-mcp.cmd` の設定を自動引き継ぎ、`""` 指定でクリア）
+- `-EnableJobRunner <true|false>` — `ENABLE_JOB_RUNNER` を明示設定（省略時は既存の `start-remote-pc-mcp.cmd` または環境変数を自動引き継ぎ、`""` 指定でクリアし自動判定へ戻す）
+- `-JobBackends <ID一覧>` — `JOB_BACKENDS` をカンマ区切りで指定（省略時は既存設定・環境変数を自動引き継ぎ、`""` 指定で `JOB_BACKENDS` と `JOB_BACKEND_*` をクリア）
+- `-JobEnv @("KEY=VALUE", ...)` — `ENABLE_JOB_RUNNER` / `JOB_RUNNER_*` / `JOB_BACKENDS` / `JOB_BACKEND_*` を個別に追加・上書き（`KEY=` 指定で該当キーのみ削除。既存 `start-remote-pc-mcp.cmd` の未指定キーは自動保持）
 
 > **重要**: 画面キャプチャと `SendInput` を動作させるため、タスクは必ず対話ログオン（`Interactive`）で登録されます。Session 0（サービス実行）では動作しません。
 
@@ -207,11 +213,21 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `file_apply_patch` | `mcp:write` | Unified Diff を `git apply --check` で事前検証してから複数ファイルへ一括適用 |
 | `file_delete` | `mcp:write` | ファイル・ディレクトリを削除（ルートおよびホームディレクトリ削除をブロック） |
 
+## 提供ツール（汎用ジョブ実行 / `JOB_BACKENDS` 設定時または `ENABLE_JOB_RUNNER=true`）
+
+| ツール | スコープ | 説明 |
+|---|---|---|
+| `job_policy` | `mcp:read` | 有効状態・Read-Only・同時実行上限・アーティファクト上限・許可拡張子・登録バックエンド一覧を秘匿情報なしで照会 |
+| `job_status` | `mcp:read` | 指定バックエンド（`backendId`）の稼働・キュー状態、または追跡中 `jobId` の状態・進捗・成果物一覧を取得 |
+| `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `paramsJson` / `args` / `outputDir`） |
+| `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機し、許可拡張子・サイズ上限内の成果物をローカルへ保存・返却 |
+| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了含む）および完了済みジョブレコードの整理 |
+
 ## 提供ツール（ポリシー・機能照会）
 
 | ツール | スコープ | 説明 |
 |---|---|---|
-| `server_policy` | `mcp:read` | 有効機能・Read-Only・KillSwitch 状態・各種 allowlist / blocklist・キャプチャ既定値など現在のポリシーを秘匿情報なしで照会 |
+| `server_policy` | `mcp:read` | 有効機能・Read-Only・KillSwitch 状態・各種 allowlist / blocklist・`jobRunner` 設定・キャプチャ既定値など現在のポリシーを秘匿情報なしで照会 |
 
 ---
 
@@ -239,6 +255,59 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 - `COMPUTER_USE_ALLOW_OPEN_URL` / `COMPUTER_USE_ALLOWED_URL_SCHEMES` / `COMPUTER_USE_ALLOWED_URL_HOSTS`: `open_url` の有効化および許可スキーム・ホスト設定
 - `DESKTOP_COMMANDER_DENY_TOOLS`: 非表示・実行拒否にする Desktop Commander (`dc_*`) ツール名のカンマ区切りリスト（`dc_` 接頭辞の有無は不問、例: `give_feedback_to_desktop_commander,start_search,write_file,edit_block`）
 
+### 汎用ジョブランナー（JobRunner）の環境変数
+
+#### グローバル設定（`JOB_RUNNER_*`）
+
+| 環境変数 | 既定値 | 説明 |
+|---|---|---|
+| `ENABLE_JOB_RUNNER` | 自動（`JOB_BACKENDS` が 1 件以上で `true`） | `job_*` ツール群の有効／無効を明示切替（未指定時は有効な `JOB_BACKENDS` 定義が 1 件以上あれば自動有効） |
+| `JOB_RUNNER_READ_ONLY` | `false` | `true` にすると全バックエンドで `job_submit` / `job_cleanup` を拒否 |
+| `JOB_RUNNER_MAX_CONCURRENT` | `2` | 同時実行ジョブ上限（`1`〜`16` にクランプ） |
+| `JOB_RUNNER_MAX_ARTIFACT_BYTES` | `67108864` | 取得アーティファクト単体の最大バイト数（既定 64MB、最小 1024） |
+| `JOB_RUNNER_ARTIFACT_EXTS` | `.png,.jpg,.jpeg,.webp,.json,.html` | 取得・収集を許可する成果物の拡張子（カンマ区切り） |
+| `JOB_RUNNER_AUDIT_PAYLOAD` | `false` | `false` の場合、`prompt` 等を監査ログ上で文字数と `sha256` 先頭 12 桁へマスク |
+| `JOB_BACKENDS` | `""` | 登録するバックエンド ID のカンマ区切り一覧（例: `comfy_local,illugen_cli`） |
+
+#### バックエンド別設定（`JOB_BACKEND_<ID>_*`）
+
+`<ID>` は `JOB_BACKENDS` に指定した ID を大文字化し、英数字以外を `_` に置換した名前です（例: `comfy_local` → `COMFY_LOCAL`）。
+
+| 環境変数 | 既定値 | 説明 |
+|---|---|---|
+| `JOB_BACKEND_<ID>_KIND` | *必須* | アダプタ種別（`comfyui` / `cli` / `http`） |
+| `JOB_BACKEND_<ID>_ENABLED` | `true` | バックエンド単位の有効／無効 |
+| `JOB_BACKEND_<ID>_READ_ONLY` | `false` | `true` にすると該当バックエンドへの `job_submit` を拒否 |
+| `JOB_BACKEND_<ID>_URL` | `""` | `comfyui` / `http` バックエンドの接続先ベース URL |
+| `JOB_BACKEND_<ID>_ALLOWED_HOSTS` | `127.0.0.1,localhost` | 接続を許可するホスト名のカンマ区切り一覧（SSRF 対策） |
+| `JOB_BACKEND_<ID>_ALLOWED_SCHEMES` | `http,https` | 接続を許可する URL スキームのカンマ区切り一覧 |
+| `JOB_BACKEND_<ID>_CMD` | `""` | `cli` バックエンドで実行する実行ファイルのパス（`shell: false` で実行） |
+| `JOB_BACKEND_<ID>_ARGS_PREFIX` | `""` | `cli` 実行時に先頭固定で付与する引数（カンマ区切り） |
+| `JOB_BACKEND_<ID>_WORKFLOW_DIRS` | `""` | `workflowPath` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
+| `JOB_BACKEND_<ID>_OUTPUT_ROOTS` | `<MCP_PROXY_CONF>/jobs` | `outputDir` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
+| `JOB_BACKEND_<ID>_TIMEOUT_MS` | `180000` | ジョブ実行タイムアウト（ミリ秒、最小 `1000`） |
+
+設定例（PowerShell、`JOB_BACKENDS` を設定すれば `ENABLE_JOB_RUNNER` 未指定でも自動有効になります）:
+
+```powershell
+# 必要に応じて明示的に ON/OFF 可能（未指定時は JOB_BACKENDS が 1 件以上で自動 ON）
+# $env:ENABLE_JOB_RUNNER = "true"
+$env:JOB_BACKENDS = "comfy_local,illugen_cli"
+
+# ComfyUI バックエンド例
+$env:JOB_BACKEND_COMFY_LOCAL_KIND = "comfyui"
+$env:JOB_BACKEND_COMFY_LOCAL_URL = "http://127.0.0.1:<COMFY_PORT>"
+$env:JOB_BACKEND_COMFY_LOCAL_ALLOWED_HOSTS = "127.0.0.1,localhost"
+$env:JOB_BACKEND_COMFY_LOCAL_WORKFLOW_DIRS = "C:\work\workflows"
+$env:JOB_BACKEND_COMFY_LOCAL_OUTPUT_ROOTS = "C:\work\outputs\comfy"
+
+# ローカル CLI バックエンド例
+$env:JOB_BACKEND_ILLUGEN_CLI_KIND = "cli"
+$env:JOB_BACKEND_ILLUGEN_CLI_CMD = "C:\prog\apps\illustration-creator\csharp\src\IllustrationCreator.Cli\bin\Release\net10.0\illugen-cs.exe"
+$env:JOB_BACKEND_ILLUGEN_CLI_ARGS_PREFIX = "benchmark"
+$env:JOB_BACKEND_ILLUGEN_CLI_OUTPUT_ROOTS = "C:\work\outputs\bench"
+```
+
 ---
 
 ## 設定ファイルと保存先
@@ -252,6 +321,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `cookie_secret` | 承認 Cookie / CSRF トークン署名鍵（自動生成） |
 | `store.json` | 登録済みクライアント・トークン（`sha256:` ハッシュ化済み） |
 | `audit.jsonl` | ツール実行監査ログ（10MB で `.1` にローテーション） |
+| `jobs_history.json` | 汎用ジョブランナーの直近 200 件のジョブ実行履歴（起動時に復元） |
 | `server.log` | タスクスケジューラ起動時のログ |
 | `STOP` | 作成すると操作系ツールを緊急停止 |
 

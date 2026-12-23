@@ -25,6 +25,7 @@ function collectArtifacts(dir: string, allowedExts: Set<string>, maxArtifactByte
 export class LocalCliJobAdapter implements JobAdapter {
   readonly kind = "cli" as const;
   private readonly results = new Map<string, { ok: boolean; error?: string; stdoutTail?: string }>();
+  private readonly activePids = new Map<string, number>();
 
   async checkStatus(backend: JobBackendConfig) {
     if (!backend.command) {
@@ -54,7 +55,7 @@ export class LocalCliJobAdapter implements JobAdapter {
     const externalId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     await new Promise<void>((resolve, reject) => {
-      execFile(
+      const child = execFile(
         backend.command!,
         finalArgs,
         {
@@ -64,6 +65,7 @@ export class LocalCliJobAdapter implements JobAdapter {
           signal,
         },
         (err, stdout, stderr) => {
+          this.activePids.delete(externalId);
           const tail = `${stdout ?? ""}\n${stderr ?? ""}`.trim().slice(-1500);
           if (err) {
             this.results.set(externalId, { ok: false, error: err.message, stdoutTail: tail });
@@ -74,6 +76,9 @@ export class LocalCliJobAdapter implements JobAdapter {
           }
         },
       );
+      if (child.pid) {
+        this.activePids.set(externalId, child.pid);
+      }
     }).catch(() => {
       // Captured in this.results and surfaced in pollAndFetch
     });
@@ -100,5 +105,25 @@ export class LocalCliJobAdapter implements JobAdapter {
       progress: 100,
       artifacts,
     };
+  }
+
+  async cancel(_backend: JobBackendConfig, record: JobRecord): Promise<void> {
+    if (!record.externalId) return;
+    const pid = this.activePids.get(record.externalId);
+    this.activePids.delete(record.externalId);
+    if (!pid) return;
+    try {
+      if (process.platform === "win32") {
+        execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+      } else {
+        process.kill(-pid, "SIGTERM");
+      }
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore already exited process
+      }
+    }
   }
 }
