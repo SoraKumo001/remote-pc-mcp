@@ -325,7 +325,7 @@ $env:JOB_BACKEND_ILLUGEN_CLI_OUTPUT_ROOTS = "C:\work\outputs\bench"
 | `server.log` | タスクスケジューラ起動時のログ |
 | `STOP` | 作成すると操作系ツールを緊急停止 |
 
-環境変数の一覧は [.env.example](.env.example) を参照してください。起動時にカレントディレクトリまたはリポジトリ直下に `.env` が存在する場合は自動で読み込まれます（既にシェルや `start-remote-pc-mcp.cmd` で設定されている環境変数が優先され、上書きされません。別パスを指定する場合は `MCP_ENV_FILE` を設定してください）。
+環境変数の一覧は [.env.example](.env.example) を参照してください。起動時にカレントディレクトリまたはリポジトリ直下に `.env` が存在する場合は自動で読み込まれます（既にシェルや `start-remote-pc-mcp.cmd` で設定されている環境変数が優先され、上書きされません。別パスを指定する場合は `MCP_ENV_FILE` を設定してください）。AI エージェント向けの手順書は [AGENTS.md](AGENTS.md) を参照してください。
 
 ---
 
