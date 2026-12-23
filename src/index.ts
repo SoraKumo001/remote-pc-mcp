@@ -11,6 +11,7 @@ import { loadConfig, type AppConfig } from "./config.js";
 import { CoordinateMapper } from "./computer/coords.js";
 import type { ComputerDriver } from "./computer/driver.js";
 import { WindowsComputerDriver } from "./computer/drivers/windows/index.js";
+import { JobRunner } from "./jobs/runner.js";
 import { DesktopCommanderBridge } from "./mcp/desktopBridge.js";
 import { createMcpServer } from "./mcp/server.js";
 import { AuditLogger } from "./safety/audit.js";
@@ -62,6 +63,10 @@ export async function createApp(
     desktopBridge = new DesktopCommanderBridge(config);
     await desktopBridge.start();
   }
+
+  const jobRunner: JobRunner | null = config.jobRunner.enableJobs
+    ? new JobRunner(config, killSwitch, audit)
+    : null;
 
   const sessions = new Map<string, McpSession>();
 
@@ -154,6 +159,7 @@ export async function createApp(
           killSwitch,
           audit,
           desktopBridge,
+          jobRunner,
           actor,
           sessionId: assignedSessionId,
           scopes,
@@ -309,6 +315,13 @@ export async function createApp(
       for (const s of [...sessions.values()]) {
         await s.dispose();
       }
+      if (jobRunner) {
+        try {
+          await jobRunner.forceCleanup("system", "shutdown");
+        } catch {
+          // ignore cleanup errors during shutdown
+        }
+      }
       await desktopBridge?.stop();
       await driver?.dispose?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -335,7 +348,7 @@ if (isMain && process.env.VITEST !== "true") {
 
   app.server.listen(config.listenPort, config.listenHost, () => {
     console.log(
-      `remote-pc-mcp listening on http://${config.listenHost}:${config.listenPort} (public=${config.publicBase}, computerUse=${config.enableComputerUse}, readOnly=${config.computerUseReadOnly}, desktopCommander=${config.enableDesktopCommander})`,
+      `remote-pc-mcp listening on http://${config.listenHost}:${config.listenPort} (public=${config.publicBase}, computerUse=${config.enableComputerUse}, readOnly=${config.computerUseReadOnly}, desktopCommander=${config.enableDesktopCommander}, jobRunner=${config.jobRunner.enableJobs}:${config.jobRunner.backends.size})`,
     );
   });
 }

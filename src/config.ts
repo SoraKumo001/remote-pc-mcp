@@ -1,6 +1,33 @@
 import os from "node:os";
 import path from "node:path";
 
+export type JobBackendKind = "comfyui" | "cli" | "http";
+
+export interface JobBackendConfig {
+  id: string;
+  kind: JobBackendKind;
+  enabled: boolean;
+  baseUrl?: string;
+  command?: string;
+  fixedArgsPrefix: string[];
+  allowedHosts: Set<string>;
+  allowedSchemes: Set<string>;
+  workflowDirs: string[];
+  outputRoots: string[];
+  timeoutMs: number;
+  readOnly: boolean;
+}
+
+export interface JobRunnerConfig {
+  enableJobs: boolean;
+  jobsReadOnly: boolean;
+  maxConcurrentJobs: number;
+  maxArtifactBytes: number;
+  allowedArtifactExts: Set<string>;
+  auditPayload: boolean;
+  backends: Map<string, JobBackendConfig>;
+}
+
 export interface AppConfig {
   listenHost: string;
   listenPort: number;
@@ -59,6 +86,9 @@ export interface AppConfig {
   computerUseAllowOpenUrl: boolean;
   computerUseAllowedUrlSchemes: Set<string>;
   computerUseAllowedUrlHosts: Set<string>;
+
+  // Generic job runner (ComfyUI / CLI / HTTP adapters)
+  jobRunner: JobRunnerConfig;
 }
 
 function expandHome(p: string): string {
@@ -160,6 +190,98 @@ export function loadConfig(): AppConfig {
     parseLowerList(process.env.DESKTOP_COMMANDER_DENY_TOOLS),
   );
 
+  const parsePathList = (raw?: string): string[] =>
+    (raw ?? "")
+      .split(",")
+      .map((p) => expandHome(p.trim()))
+      .filter(Boolean)
+      .map((p) => path.resolve(p));
+
+  const parseJobBackendKind = (raw?: string): JobBackendKind | null => {
+    const v = raw?.trim().toLowerCase();
+    if (v === "comfyui" || v === "cli" || v === "http") return v;
+    return null;
+  };
+
+  const normalizeEnvId = (id: string): string =>
+    id.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+
+  const jobBackendIds = (process.env.JOB_BACKENDS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const jobBackends = new Map<string, JobBackendConfig>();
+  const defaultJobOutputRoot = path.join(confDir, "jobs");
+
+  for (const rawId of jobBackendIds) {
+    const id = rawId.toLowerCase();
+    const envKey = normalizeEnvId(rawId);
+    const kind = parseJobBackendKind(process.env[`JOB_BACKEND_${envKey}_KIND`]);
+    if (!kind) continue;
+
+    const enabled = envBool(`JOB_BACKEND_${envKey}_ENABLED`, true);
+    const readOnly = envBool(`JOB_BACKEND_${envKey}_READ_ONLY`, false);
+    const baseUrl = process.env[`JOB_BACKEND_${envKey}_URL`]?.trim() || undefined;
+    const commandRaw = process.env[`JOB_BACKEND_${envKey}_CMD`]?.trim();
+    const command = commandRaw ? expandHome(commandRaw) : undefined;
+    const fixedArgsPrefix = (process.env[`JOB_BACKEND_${envKey}_ARGS_PREFIX`] ?? "")
+      .split(",")
+      .map((a) => a.trim())
+      .filter(Boolean);
+
+    const hostsRaw = process.env[`JOB_BACKEND_${envKey}_ALLOWED_HOSTS`];
+    const allowedHosts = new Set(
+      hostsRaw && hostsRaw.trim().length > 0
+        ? parseLowerList(hostsRaw)
+        : ["127.0.0.1", "localhost"],
+    );
+    const allowedSchemes = new Set(
+      parseLowerList(process.env[`JOB_BACKEND_${envKey}_ALLOWED_SCHEMES`] ?? "http,https"),
+    );
+
+    const workflowDirs = parsePathList(process.env[`JOB_BACKEND_${envKey}_WORKFLOW_DIRS`]);
+    const outputRootsRaw = parsePathList(process.env[`JOB_BACKEND_${envKey}_OUTPUT_ROOTS`]);
+    const outputRoots = outputRootsRaw.length > 0 ? outputRootsRaw : [defaultJobOutputRoot];
+    const timeoutMs = Math.max(1000, envInt(`JOB_BACKEND_${envKey}_TIMEOUT_MS`, 180_000));
+
+    jobBackends.set(id, {
+      id,
+      kind,
+      enabled,
+      baseUrl,
+      command,
+      fixedArgsPrefix,
+      allowedHosts,
+      allowedSchemes,
+      workflowDirs,
+      outputRoots,
+      timeoutMs,
+      readOnly,
+    });
+  }
+
+  const allowedArtifactExts = new Set(
+    (
+      process.env.JOB_RUNNER_ARTIFACT_EXTS ??
+      ".png,.jpg,.jpeg,.webp,.json,.html"
+    )
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean)
+      .map((e) => (e.startsWith(".") ? e : `.${e}`)),
+  );
+
+  const jobRunner: JobRunnerConfig = {
+    enableJobs: envBool("ENABLE_JOB_RUNNER", false),
+    jobsReadOnly: envBool("JOB_RUNNER_READ_ONLY", false),
+    maxConcurrentJobs: Math.min(16, Math.max(1, envInt("JOB_RUNNER_MAX_CONCURRENT", 2))),
+    maxArtifactBytes: Math.max(1024, envInt("JOB_RUNNER_MAX_ARTIFACT_BYTES", 64 * 1024 * 1024)),
+    allowedArtifactExts,
+    auditPayload: envBool("JOB_RUNNER_AUDIT_PAYLOAD", false),
+    backends: jobBackends,
+  };
+
   return {
     listenHost,
     listenPort,
@@ -220,6 +342,7 @@ export function loadConfig(): AppConfig {
     computerUseAllowOpenUrl: envBool("COMPUTER_USE_ALLOW_OPEN_URL", false),
     computerUseAllowedUrlSchemes,
     computerUseAllowedUrlHosts,
+    jobRunner,
   };
 }
 

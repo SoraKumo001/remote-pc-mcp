@@ -12,7 +12,7 @@ export interface AuditEntry {
 }
 
 const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
-const SENSITIVE_KEY_RE = /^(password|passwd|secret|token|authorization|api_?key|owner_code)$/i;
+const SENSITIVE_KEY_RE = /^(password|passwd|secret|token|authorization|api_?key|owner_code|headers|bearer|workflow_secret)$/i;
 
 export class AuditLogger {
   private readonly logFile: string;

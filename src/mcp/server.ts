@@ -10,9 +10,23 @@ import { CoordinateMapper } from "../computer/coords.js";
 import type { ComputerDriver } from "../computer/driver.js";
 import { registerComputerTools } from "../computer/tools.js";
 import { registerDevTools } from "../dev/tools.js";
+import { JobRunner } from "../jobs/runner.js";
+import { registerJobTools } from "../jobs/tools.js";
 import type { AuditLogger } from "../safety/audit.js";
 import type { KillSwitch } from "../safety/killSwitch.js";
 import type { DesktopCommanderBridge } from "./desktopBridge.js";
+
+export interface JobRunnerRegistryLike {
+  listPolicies(): Array<{
+    id: string;
+    kind: string;
+    enabled: boolean;
+    readOnly: boolean;
+    allowedHosts: string[];
+    workflowDirsCount: number;
+    outputRootsCount: number;
+  }>;
+}
 
 export interface CreateMcpServerDeps {
   config: AppConfig;
@@ -21,6 +35,7 @@ export interface CreateMcpServerDeps {
   killSwitch: KillSwitch;
   audit: AuditLogger;
   desktopBridge: DesktopCommanderBridge | null;
+  jobRunner?: JobRunnerRegistryLike | null;
   actor?: string;
   sessionId?: string;
   scopes?: string[];
@@ -140,6 +155,22 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
     });
   }
 
+  if (deps.config.jobRunner.enableJobs) {
+    const runner =
+      deps.jobRunner && "submit" in deps.jobRunner
+        ? (deps.jobRunner as unknown as JobRunner)
+        : new JobRunner(deps.config, deps.killSwitch, deps.audit);
+    registerJobTools(server, {
+      config: deps.config,
+      jobRunner: runner,
+      killSwitch: deps.killSwitch,
+      audit: deps.audit,
+      actor: deps.actor,
+      sessionId: deps.sessionId,
+      scopes: deps.scopes,
+    });
+  }
+
   server.tool(
     "server_policy",
     "Inspect active Remote PC MCP capabilities, safety policy, allowlists (apps, URL hosts/schemes, window guards), and defaults without revealing secrets.",
@@ -170,6 +201,7 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
           desktopCommander: Boolean(deps.config.enableDesktopCommander && deps.desktopBridge),
           imageProcessing: Boolean(deps.driver?.processImageFile),
           screenChangeWatch: Boolean(deps.driver?.sampleScreenGrid),
+          jobRunner: Boolean(deps.config.jobRunner.enableJobs && deps.jobRunner),
         },
         scopes: [...scopeSet],
         allowedApps: [...deps.config.computerUseAllowedApps.keys()],
@@ -181,6 +213,25 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
         denyWindows: [...deps.config.computerUseDenyWindows],
         guardCapture: deps.config.computerUseGuardCapture,
         desktopCommanderDenyTools: [...deps.config.desktopCommanderDenyTools],
+        jobRunner: {
+          enabled: deps.config.jobRunner.enableJobs,
+          readOnly: deps.config.jobRunner.jobsReadOnly,
+          maxConcurrentJobs: deps.config.jobRunner.maxConcurrentJobs,
+          maxArtifactBytes: deps.config.jobRunner.maxArtifactBytes,
+          allowedArtifactExts: [...deps.config.jobRunner.allowedArtifactExts],
+          auditPayload: deps.config.jobRunner.auditPayload,
+          backends: deps.jobRunner
+            ? deps.jobRunner.listPolicies()
+            : [...deps.config.jobRunner.backends.values()].map((b) => ({
+                id: b.id,
+                kind: b.kind,
+                enabled: b.enabled,
+                readOnly: b.readOnly,
+                allowedHosts: [...b.allowedHosts],
+                workflowDirsCount: b.workflowDirs.length,
+                outputRootsCount: b.outputRoots.length,
+              })),
+        },
         captureDefaults: {
           maxWidth: deps.config.computerUseMaxWidth,
           format: deps.config.computerUseDefaultFormat,
