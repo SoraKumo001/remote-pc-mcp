@@ -16,20 +16,7 @@ $DistEntry = Join-Path $RepoDir "dist\index.js"
 $StartCmd = Join-Path $ConfDir "start-remote-pc-mcp.cmd"
 $LogFile = Join-Path $ConfDir "server.log"
 
-if ($Build) {
-    Write-Host "Building remote-pc-mcp..."
-    Push-Location $RepoDir
-    try {
-        & npm run build
-        if ($LASTEXITCODE -ne 0) {
-            throw "npm run build failed with exit code $LASTEXITCODE"
-        }
-    } finally {
-        Pop-Location
-    }
-}
-
-if (-not (Test-Path -LiteralPath $DistEntry)) {
+if (-not $Build -and -not (Test-Path -LiteralPath $DistEntry)) {
     throw "dist\index.js not found. Run 'npm run build' (or pass -Build) first."
 }
 
@@ -48,28 +35,48 @@ if (-not $Existing) {
     throw "Scheduled task '$TaskName' is not registered. Run '.\scripts\install-tasks.ps1 -PublicHost <host>' first."
 }
 
+function Get-RemotePcMcpProcesses {
+    Get-CimInstance Win32_Process | Where-Object {
+        ($_.CommandLine -like "*remote-pc-mcp*dist\index.js*") -or
+        ($_.CommandLine -like "*remote-pc-mcp*win-helper.exe*") -or
+        ($_.ExecutablePath -like "*remote-pc-mcp*win-helper.exe*")
+    }
+}
+
 Write-Host "Stopping task: $TaskName"
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 
-# Stop lingering remote-pc-mcp / win-helper.exe processes spawned via wscript.exe.
-$targets = Get-CimInstance Win32_Process | Where-Object {
-    ($_.CommandLine -like "*remote-pc-mcp*dist\index.js*") -or
-    ($_.CommandLine -like "*remote-pc-mcp*win-helper.exe*")
-}
+# Stop lingering remote-pc-mcp / win-helper.exe processes before optional build
+# so csc.exe does not fail with CS0016 locking win-helper.exe and port binding succeeds cleanly.
+$targets = Get-RemotePcMcpProcesses
 foreach ($proc in $targets) {
     Write-Host "Stopping PID $($proc.ProcessId): $($proc.Name)"
     Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# Wait briefly for processes to release the listening port.
-$deadlineStop = (Get-Date).AddSeconds(3)
+# Wait briefly for processes to exit and release file locks / listening port.
+$deadlineStop = (Get-Date).AddSeconds(5)
 while ((Get-Date) -lt $deadlineStop) {
-    $stillRunning = Get-CimInstance Win32_Process | Where-Object {
-        ($_.CommandLine -like "*remote-pc-mcp*dist\index.js*") -or
-        ($_.CommandLine -like "*remote-pc-mcp*win-helper.exe*")
-    }
+    $stillRunning = Get-RemotePcMcpProcesses
     if (-not $stillRunning) { break }
     Start-Sleep -Milliseconds 200
+}
+
+if ($Build) {
+    Write-Host "Building remote-pc-mcp..."
+    Push-Location $RepoDir
+    try {
+        & npm run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm run build failed with exit code $LASTEXITCODE (task '$TaskName' remains stopped)."
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path -LiteralPath $DistEntry)) {
+    throw "dist\index.js not found after build."
 }
 
 Write-Host "Starting task: $TaskName"
