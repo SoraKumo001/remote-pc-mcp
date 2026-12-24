@@ -615,3 +615,254 @@ describe("JobRunner execution, persistence, forceCleanup, and audit redaction", 
     expect(abortedRec.state).toBe("cancelled");
   });
 });
+
+describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
+  it("rejects ComfyUI UI workflow JSON and non-API JSON before posting to /prompt", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_ui_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const uiWfPath = path.join(wfDir, "ui_workflow.json");
+    fs.writeFileSync(
+      uiWfPath,
+      JSON.stringify({ id: "abc", nodes: [{ id: 1, type: "KSampler" }], links: [], version: 0.4 }),
+      "utf8",
+    );
+    const badWfPath = path.join(wfDir, "not_api.json");
+    fs.writeFileSync(badWfPath, JSON.stringify({ hello: "world" }), "utf8");
+
+    let promptCalls = 0;
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/prompt") promptCalls++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ prompt_id: "should_not_be_called" }));
+    });
+
+    const backend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const runner = new JobRunner(makeConfig(dir, [backend]), new KillSwitch(dir), new AuditLogger(dir, true, false));
+
+    const uiRec = await runner.submit({ backendId: "comfy_local", workflowPath: uiWfPath });
+    expect(uiRec.state).toBe("failed");
+    expect(uiRec.error).toContain("UI workflow format detected");
+    expect(uiRec.error).toContain("Export (API)");
+
+    const badRec = await runner.submit({ backendId: "comfy_local", workflowPath: badWfPath });
+    expect(badRec.state).toBe("failed");
+    expect(badRec.error).toContain("no nodes with 'class_type' found");
+
+    expect(promptCalls).toBe(0);
+  });
+
+  it("updates only positive CLIPTextEncode nodes and preserves linked seeds", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_prompt_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    // Workflow 1: positive/negative wired into KSampler + linked noise_seed on another node
+    const sdxlWfPath = path.join(wfDir, "sdxl_api.json");
+    fs.writeFileSync(
+      sdxlWfPath,
+      JSON.stringify({
+        "3": {
+          class_type: "KSampler",
+          inputs: { positive: ["6", 0], negative: ["7", 0], seed: 100 },
+        },
+        "6": {
+          class_type: "CLIPTextEncode",
+          inputs: { clip: ["4", 1], text: "old positive" },
+          _meta: { title: "CLIP Text Encode (Prompt)" },
+        },
+        "7": {
+          class_type: "CLIPTextEncode",
+          inputs: { clip: ["4", 1], text: "lowres, blurry" },
+          _meta: { title: "CLIP Text Encode (Negative Prompt)" },
+        },
+        "10": {
+          class_type: "RandomNoise",
+          inputs: { noise_seed: ["11", 0] },
+        },
+      }),
+      "utf8",
+    );
+
+    // Workflow 2: no KSampler positive/negative link, rely on _meta.title
+    const titleWfPath = path.join(wfDir, "title_only_api.json");
+    fs.writeFileSync(
+      titleWfPath,
+      JSON.stringify({
+        "1": {
+          class_type: "CLIPTextEncode",
+          inputs: { text: "pos default" },
+          _meta: { title: "Positive Prompt" },
+        },
+        "2": {
+          class_type: "CLIPTextEncode",
+          inputs: { text: "neg default" },
+          _meta: { title: "Neg Prompt" },
+        },
+      }),
+      "utf8",
+    );
+
+    const submittedPayloads: Array<Record<string, { inputs?: Record<string, unknown> }>> = [];
+    const { baseUrl } = await startMockHttpServer((req, res, body) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const parsed = JSON.parse(body) as { prompt: Record<string, { inputs?: Record<string, unknown> }> };
+        submittedPayloads.push(parsed.prompt);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: `p_${submittedPayloads.length}` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const backend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const runner = new JobRunner(makeConfig(dir, [backend]), new KillSwitch(dir), new AuditLogger(dir, true, false));
+
+    const rec1 = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: sdxlWfPath,
+      prompt: "brand new anime sky",
+      seed: 777,
+    });
+    expect(rec1.state).toBe("running");
+    expect(submittedPayloads[0]["6"].inputs?.text).toBe("brand new anime sky");
+    expect(submittedPayloads[0]["7"].inputs?.text).toBe("lowres, blurry");
+    expect(submittedPayloads[0]["3"].inputs?.seed).toBe(777);
+    expect(submittedPayloads[0]["10"].inputs?.noise_seed).toEqual(["11", 0]);
+
+    const rec2 = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: titleWfPath,
+      prompt: "updated pos only",
+    });
+    expect(rec2.state).toBe("running");
+    expect(submittedPayloads[1]["1"].inputs?.text).toBe("updated pos only");
+    expect(submittedPayloads[1]["2"].inputs?.text).toBe("neg default");
+  });
+
+  it("handles ComfyUI completed-with-no-outputs and surfaces execution_error details from history", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_poll_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const wfPath = path.join(wfDir, "min_api.json");
+    fs.writeFileSync(
+      wfPath,
+      JSON.stringify({ "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "model.safetensors" } } }),
+      "utf8",
+    );
+
+    let seq = 0;
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const promptId = seq++ === 0 ? "p_empty_done" : "p_exec_err";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: promptId }));
+        return;
+      }
+      if (req.url === "/history/p_empty_done") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            p_empty_done: {
+              status: { status_str: "success", completed: true, messages: [] },
+              outputs: {},
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/history/p_exec_err") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            p_exec_err: {
+              status: {
+                status_str: "error",
+                completed: false,
+                messages: [
+                  ["execution_start", { prompt_id: "p_exec_err" }],
+                  [
+                    "execution_error",
+                    {
+                      node_id: "4",
+                      node_type: "CheckpointLoaderSimple",
+                      exception_type: "ValueError",
+                      exception_message: "Checkpoint missing",
+                    },
+                  ],
+                ],
+              },
+              outputs: {},
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const backend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const config = makeConfig(dir, [backend]);
+    const killSwitch = new KillSwitch(dir);
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(config, killSwitch, audit);
+
+    // Completed job with empty outputs completes immediately without waiting for timeout
+    const recEmpty = await runner.submit({ backendId: "comfy_local", workflowPath: wfPath });
+    const doneEmpty = await runner.waitAndFetch(recEmpty.jobId, 5000, 250);
+    expect(doneEmpty.state).toBe("succeeded");
+    expect(doneEmpty.progress).toBe(100);
+    expect(doneEmpty.artifacts).toEqual([]);
+
+    // Execution error includes node & exception details
+    const recErr = await runner.submit({ backendId: "comfy_local", workflowPath: wfPath });
+    const doneErr = await runner.waitAndFetch(recErr.jobId, 5000, 250);
+    expect(doneErr.state).toBe("failed");
+    expect(doneErr.error).toContain("node 4 CheckpointLoaderSimple");
+    expect(doneErr.error).toContain("ValueError: Checkpoint missing");
+
+    // Verify job_wait_fetch MCP tool schema exposes default timeoutMs of 45000ms
+    const server = new McpServer({ name: "jobs-schema-test", version: "1.0.0" }, { capabilities: { tools: {} } });
+    registerJobTools(server, { config, jobRunner: runner, killSwitch, audit, scopes: ["mcp:read", "mcp:write"] });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "jobs-schema-client", version: "1.0.0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const listed = await client.listTools();
+      const waitTool = listed.tools.find((t) => t.name === "job_wait_fetch");
+      expect(waitTool).toBeDefined();
+      const props = (waitTool?.inputSchema as { properties?: Record<string, { default?: unknown }> })?.properties;
+      expect(props?.timeoutMs?.default).toBe(45000);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+});

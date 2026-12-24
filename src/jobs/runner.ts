@@ -282,7 +282,7 @@ export class JobRunner {
 
   async waitAndFetch(
     jobId: string,
-    timeoutMs = 60_000,
+    timeoutMs = 45_000,
     pollIntervalMs = 1000,
     actor?: string,
     sessionId?: string,

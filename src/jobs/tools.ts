@@ -107,10 +107,16 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
 
   server.tool(
     "job_wait_fetch",
-    "Poll a submitted job until completion and fetch allowed artifacts.",
+    "Poll a submitted job until completion and fetch allowed artifacts. If still running when timeoutMs elapses, returns the current running status so callers can poll again without hitting client request timeouts.",
     {
       jobId: z.string().describe("Tracked job ID returned by job_submit."),
-      timeoutMs: z.number().int().min(1000).max(600000).default(120000).describe("Max wait duration in ms."),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(1000)
+        .max(600000)
+        .default(45000)
+        .describe("Max wait duration per call in ms (default 45000 to stay below common 60s MCP client timeouts; call again if still running)."),
       pollIntervalMs: z.number().int().min(250).max(15000).default(1000).describe("Polling interval in ms."),
     },
     async ({ jobId, timeoutMs, pollIntervalMs }) => {

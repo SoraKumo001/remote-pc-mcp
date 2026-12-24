@@ -3,6 +3,23 @@ import path from "node:path";
 import type { JobBackendConfig } from "../../config.js";
 import type { JobAdapter, JobArtifact, JobRecord, JobSubmitInput } from "../types.js";
 
+interface ComfyWorkflowNode {
+  class_type?: string;
+  inputs?: Record<string, unknown>;
+  _meta?: { title?: string };
+}
+
+type ComfyHistoryStatusMessage = [string, Record<string, unknown>?];
+
+interface ComfyHistoryEntry {
+  status?: {
+    status_str?: string;
+    completed?: boolean;
+    messages?: ComfyHistoryStatusMessage[];
+  };
+  outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
+}
+
 function guessMime(ext: string): string {
   switch (ext.toLowerCase()) {
     case ".png": return "image/png";
@@ -13,6 +30,68 @@ function guessMime(ext: string): string {
     case ".html": return "text/html";
     default: return "application/octet-stream";
   }
+}
+
+function parseComfyApiWorkflow(rawText: string): Record<string, ComfyWorkflowNode> {
+  const raw: unknown = JSON.parse(rawText);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid ComfyUI workflow JSON: expected an object in API prompt format.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.nodes)) {
+    throw new Error(
+      "ComfyUI UI workflow format detected (contains top-level 'nodes' array). Export the workflow in API format (File -> Export (API)) and pass that JSON to workflowPath.",
+    );
+  }
+  const hasApiNode = Object.values(obj).some(
+    (v) => Boolean(v && typeof v === "object" && !Array.isArray(v) && typeof (v as ComfyWorkflowNode).class_type === "string"),
+  );
+  if (!hasApiNode) {
+    throw new Error(
+      "Invalid ComfyUI API workflow: no nodes with 'class_type' found. Ensure the workflow is exported in ComfyUI API format.",
+    );
+  }
+  return structuredClone(obj) as Record<string, ComfyWorkflowNode>;
+}
+
+function getLinkedNodeId(value: unknown): string | undefined {
+  if (!Array.isArray(value) || value.length < 2) return undefined;
+  const target = value[0];
+  if (typeof target === "string" && target.length > 0) return target;
+  if (typeof target === "number" && Number.isFinite(target)) return String(target);
+  return undefined;
+}
+
+function isNegativeTitle(title?: string): boolean {
+  if (!title) return false;
+  const lower = title.toLowerCase();
+  if (lower.includes("positive")) return false;
+  return lower.includes("negative") || /\bneg\b/.test(lower);
+}
+
+function formatComfyExecutionError(entry: ComfyHistoryEntry): string {
+  const messages = entry.status?.messages;
+  if (Array.isArray(messages)) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (!Array.isArray(msg) || msg[0] !== "execution_error") continue;
+      const detail = msg[1];
+      if (detail && typeof detail === "object") {
+        const nodeId =
+          typeof detail.node_id === "string" || typeof detail.node_id === "number" ? String(detail.node_id) : "";
+        const nodeType = typeof detail.node_type === "string" ? detail.node_type : "";
+        const excType = typeof detail.exception_type === "string" ? detail.exception_type : "";
+        const excMsg = typeof detail.exception_message === "string" ? detail.exception_message.trim() : "";
+        const nodePart = [nodeId ? `node ${nodeId}` : "", nodeType].filter(Boolean).join(" ");
+        const errPart = [excType, excMsg].filter(Boolean).join(": ");
+        if (nodePart || errPart) {
+          const prefix = nodePart ? `ComfyUI execution error (${nodePart})` : "ComfyUI execution error";
+          return errPart ? `${prefix}: ${errPart}`.slice(0, 500) : prefix;
+        }
+      }
+    }
+  }
+  return "ComfyUI reported execution error";
 }
 
 export class ComfyUiJobAdapter implements JobAdapter {
@@ -54,27 +133,63 @@ export class ComfyUiJobAdapter implements JobAdapter {
     if (!backend.baseUrl) throw new Error("ComfyUI backend missing baseUrl");
     if (!resolvedWorkflowPath) throw new Error("ComfyUI job requires workflowPath");
 
-    const raw = JSON.parse(fs.readFileSync(resolvedWorkflowPath, "utf8")) as Record<string, unknown>;
-    const workflow = structuredClone(raw) as Record<
-      string,
-      { class_type?: string; inputs?: Record<string, unknown> }
-    >;
+    const workflow = parseComfyApiWorkflow(fs.readFileSync(resolvedWorkflowPath, "utf8"));
 
     let extraParams: Record<string, unknown> = {};
     if (input.paramsJson) {
       extraParams = JSON.parse(input.paramsJson) as Record<string, unknown>;
     }
 
-    for (const node of Object.values(workflow)) {
-      if (!node || typeof node !== "object") continue;
-      const inputs = node.inputs;
-      if (!inputs || typeof inputs !== "object") continue;
-      if (node.class_type === "CLIPTextEncode" && typeof input.prompt === "string" && typeof inputs.text === "string") {
-        inputs.text = input.prompt;
+    if (typeof input.prompt === "string") {
+      const positiveRefs = new Set<string>();
+      const negativeRefs = new Set<string>();
+      for (const node of Object.values(workflow)) {
+        if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") continue;
+        for (const [key, val] of Object.entries(node.inputs)) {
+          const linkedId = getLinkedNodeId(val);
+          if (!linkedId) continue;
+          const lowerKey = key.toLowerCase();
+          if (lowerKey.includes("negative")) {
+            negativeRefs.add(linkedId);
+          } else if (lowerKey.includes("positive")) {
+            positiveRefs.add(linkedId);
+          }
+        }
       }
-      if (typeof input.seed === "number" && Number.isFinite(input.seed)) {
-        if ("seed" in inputs) inputs.seed = Math.trunc(input.seed);
-        else if ("noise_seed" in inputs) inputs.noise_seed = Math.trunc(input.seed);
+
+      const clipNodes = Object.entries(workflow).filter(([, node]) => {
+        if (!node || typeof node !== "object") return false;
+        return node.class_type === "CLIPTextEncode" && node.inputs && typeof node.inputs.text === "string";
+      });
+
+      const isNegativeNode = (nodeId: string, node: ComfyWorkflowNode) => {
+        const linkedOnlyNegative = negativeRefs.has(nodeId) && !positiveRefs.has(nodeId);
+        return linkedOnlyNegative || isNegativeTitle(node._meta?.title);
+      };
+
+      const positiveLinkedClipNodes = clipNodes.filter(
+        ([nodeId, node]) => positiveRefs.has(nodeId) && !isNegativeNode(nodeId, node),
+      );
+      const targets =
+        positiveLinkedClipNodes.length > 0
+          ? positiveLinkedClipNodes
+          : clipNodes.filter(([nodeId, node]) => !isNegativeNode(nodeId, node));
+
+      for (const [, node] of targets) {
+        if (node.inputs) {
+          node.inputs.text = input.prompt;
+        }
+      }
+    }
+
+    if (typeof input.seed === "number" && Number.isFinite(input.seed)) {
+      const seedVal = Math.trunc(input.seed);
+      for (const node of Object.values(workflow)) {
+        if (!node || typeof node !== "object") continue;
+        const inputs = node.inputs;
+        if (!inputs || typeof inputs !== "object") continue;
+        if ("seed" in inputs && !Array.isArray(inputs.seed)) inputs.seed = seedVal;
+        else if ("noise_seed" in inputs && !Array.isArray(inputs.noise_seed)) inputs.noise_seed = seedVal;
       }
     }
 
@@ -116,13 +231,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
     if (!histRes.ok) {
       return { done: false, progress: 10, artifacts: [] };
     }
-    const hist = (await histRes.json()) as Record<
-      string,
-      {
-        status?: { status_str?: string; completed?: boolean };
-        outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
-      }
-    >;
+    const hist = (await histRes.json()) as Record<string, ComfyHistoryEntry>;
     const entry = hist[record.externalId];
     if (!entry) {
       return { done: false, progress: 15, artifacts: [] };
@@ -130,11 +239,15 @@ export class ComfyUiJobAdapter implements JobAdapter {
 
     const statusStr = entry.status?.status_str?.toLowerCase() ?? "";
     if (statusStr === "error") {
-      return { done: true, failed: true, error: "ComfyUI reported execution error", artifacts: [] };
+      return { done: true, failed: true, error: formatComfyExecutionError(entry), artifacts: [] };
     }
 
+    const statusCompleted = Boolean(entry.status?.completed) || statusStr === "success";
     const outputs = entry.outputs;
     if (!outputs || Object.keys(outputs).length === 0) {
+      if (statusCompleted) {
+        return { done: true, failed: false, progress: 100, artifacts: [] };
+      }
       return { done: false, progress: 50, artifacts: [] };
     }
 
@@ -170,7 +283,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
       }
     }
 
-    const completed = Boolean(entry.status?.completed) || artifacts.length > 0;
+    const completed = statusCompleted || artifacts.length > 0;
     return { done: completed, progress: completed ? 100 : 75, artifacts };
   }
 }
