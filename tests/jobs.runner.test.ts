@@ -758,6 +758,167 @@ describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
     expect(submittedPayloads[1]["2"].inputs?.text).toBe("neg default");
   });
 
+  it("supports TextEncodeQwenImage21 direct prompts and upstream linked prompt nodes safely", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_qwen_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    // Workflow 1: Direct TextEncodeQwenImage21 + RandomNoise
+    const qwenDirectPath = path.join(wfDir, "qwen_direct.json");
+    fs.writeFileSync(
+      qwenDirectPath,
+      JSON.stringify({
+        "5": {
+          class_type: "TextEncodeQwenImage21",
+          inputs: { clip: ["3", 0], prompt: "old qwen prompt", negative_prompt: "keep neg", resolution: 1024 },
+        },
+        "7": {
+          class_type: "RandomNoise",
+          inputs: { noise_seed: 123 },
+        },
+      }),
+      "utf8",
+    );
+
+    // Workflow 2: TextEncodeQwenImage21 -> PreviewAny -> ComfySwitchNode -> StringConcatenate
+    const qwenLinkedPath = path.join(wfDir, "qwen_linked.json");
+    fs.writeFileSync(
+      qwenLinkedPath,
+      JSON.stringify({
+        "5": {
+          class_type: "TextEncodeQwenImage21",
+          inputs: { clip: ["3", 0], prompt: ["472", 0], negative_prompt: "keep neg", resolution: 1024 },
+        },
+        "472": {
+          class_type: "PreviewAny",
+          inputs: { source: ["474", 0] },
+        },
+        "474": {
+          class_type: "ComfySwitchNode",
+          inputs: { switch: false, on_false: ["501", 0], on_true: ["475", 0] },
+        },
+        "475": {
+          class_type: "PrimitiveStringMultiline",
+          inputs: { value: "system prompt untouched" },
+          _meta: { title: "Text (System Prompt)" },
+        },
+        "501": {
+          class_type: "StringConcatenate",
+          inputs: { string_a: "styletoken", string_b: "old body", delimiter: ", " },
+        },
+      }),
+      "utf8",
+    );
+
+    // Workflow 3: CLIPTextEncode -> StringConcatenate -> DeepTranslatorTextNode + cyclic guard
+    const clipLinkedPath = path.join(wfDir, "clip_linked.json");
+    fs.writeFileSync(
+      clipLinkedPath,
+      JSON.stringify({
+        "12": {
+          class_type: "KSampler",
+          inputs: { positive: ["10", 0], negative: ["11", 0], seed: 10 },
+        },
+        "10": {
+          class_type: "CLIPTextEncode",
+          inputs: { clip: ["17", 1], text: ["19", 0] },
+          _meta: { title: "Positive Prompt" },
+        },
+        "11": {
+          class_type: "CLIPTextEncode",
+          inputs: { clip: ["17", 1], text: "neg stays" },
+          _meta: { title: "Negative Prompt" },
+        },
+        "19": {
+          class_type: "StringConcatenate",
+          inputs: { string_a: "styletoken", string_b: ["18", 0], delimiter: ", " },
+        },
+        "18": {
+          class_type: "DeepTranslatorTextNode",
+          inputs: { text: "old jp prompt" },
+        },
+      }),
+      "utf8",
+    );
+
+    const cyclicPath = path.join(wfDir, "cyclic.json");
+    fs.writeFileSync(
+      cyclicPath,
+      JSON.stringify({
+        "1": { class_type: "TextEncodeQwenImage21", inputs: { prompt: ["2", 0], negative_prompt: "" } },
+        "2": { class_type: "PreviewAny", inputs: { source: ["3", 0] } },
+        "3": { class_type: "PreviewAny", inputs: { source: ["2", 0] } },
+      }),
+      "utf8",
+    );
+
+    const submittedPayloads: Array<Record<string, { inputs?: Record<string, unknown> }>> = [];
+    const { baseUrl } = await startMockHttpServer((req, res, body) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const parsed = JSON.parse(body) as { prompt: Record<string, { inputs?: Record<string, unknown> }> };
+        submittedPayloads.push(parsed.prompt);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: `pq_${submittedPayloads.length}` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const backend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const runner = new JobRunner(
+      makeConfig(dir, [backend], { maxConcurrentJobs: 8 }),
+      new KillSwitch(dir),
+      new AuditLogger(dir, true, false),
+    );
+
+    await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: qwenDirectPath,
+      prompt: "new qwen prompt",
+      seed: 999,
+    });
+    expect(submittedPayloads[0]["5"].inputs?.prompt).toBe("new qwen prompt");
+    expect(submittedPayloads[0]["5"].inputs?.negative_prompt).toBe("keep neg");
+    expect(submittedPayloads[0]["7"].inputs?.noise_seed).toBe(999);
+
+    await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: qwenLinkedPath,
+      prompt: "1girl, sunset",
+    });
+    expect(submittedPayloads[1]["5"].inputs?.prompt).toEqual(["472", 0]);
+    expect(submittedPayloads[1]["5"].inputs?.negative_prompt).toBe("keep neg");
+    expect(submittedPayloads[1]["501"].inputs?.string_a).toBe("styletoken");
+    expect(submittedPayloads[1]["501"].inputs?.string_b).toBe("1girl, sunset");
+    expect(submittedPayloads[1]["475"].inputs?.value).toBe("system prompt untouched");
+
+    await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: clipLinkedPath,
+      prompt: "linked translator prompt",
+    });
+    expect(submittedPayloads[2]["10"].inputs?.text).toEqual(["19", 0]);
+    expect(submittedPayloads[2]["11"].inputs?.text).toBe("neg stays");
+    expect(submittedPayloads[2]["19"].inputs?.string_a).toBe("styletoken");
+    expect(submittedPayloads[2]["18"].inputs?.text).toBe("linked translator prompt");
+
+    const cyclicRec = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: cyclicPath,
+      prompt: "safe no hang",
+    });
+    expect(cyclicRec.state).toBe("running");
+  });
+
   it("handles ComfyUI completed-with-no-outputs and surfaces execution_error details from history", async () => {
     const dir = makeTempDir("rpc_jobs_comfy_poll_");
     const wfDir = path.join(dir, "wf");

@@ -220,7 +220,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `job_policy` | `mcp:read` | 有効状態・Read-Only・同時実行上限・アーティファクト上限・許可拡張子・登録バックエンド一覧を秘匿情報なしで照会 |
 | `job_status` | `mcp:read` | 指定バックエンド（`backendId`）の稼働・キュー状態、または追跡中 `jobId` の状態・進捗・成果物一覧を取得 |
 | `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `paramsJson` / `args` / `outputDir`） |
-| `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機し、許可拡張子・サイズ上限内の成果物をローカルへ保存・返却 |
+| `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機（既定 `timeoutMs=45000` ms）し、許可拡張子・サイズ上限内の成果物を保存・返却。未完了時は `running` を返すため再呼び出しで分割ポーリング可能 |
 | `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了含む）および完了済みジョブレコードの整理 |
 
 ## 提供ツール（ポリシー・機能照会）
@@ -307,6 +307,26 @@ $env:JOB_BACKEND_ILLUGEN_CLI_CMD = "C:\prog\apps\illustration-creator\csharp\src
 $env:JOB_BACKEND_ILLUGEN_CLI_ARGS_PREFIX = "benchmark"
 $env:JOB_BACKEND_ILLUGEN_CLI_OUTPUT_ROOTS = "C:\work\outputs\bench"
 ```
+
+#### ComfyUI バックエンドの運用ポイント
+
+- **ワークフローは API 形式（`File -> Export (API)`）が必須**
+  - `workflowPath` に指定する JSON は ComfyUI の **API 形式**（各ノード ID をキーに `class_type` と `inputs` を持つオブジェクト）である必要があります。
+  - 通常の保存で出力される UI 形式 JSON（トップレベルに `nodes` 配列を持つ形式）は `/prompt` 送信前に検証エラーで拒否されます。ComfyUI のメニューから `File -> Export (API)` で書き出した JSON を `WORKFLOW_DIRS` 配下に配置してください。
+- **`prompt` / `seed` / `paramsJson` の使い分け**
+  - **`prompt`**: `CLIPTextEncode`（`inputs.text`、ポジティブ側のみ。`negative` 入力のみにリンクされたノードや `_meta.title` に `negative` / `neg` を含むノードは保護）および `TextEncodeQwenImage21`（`inputs.prompt` のみ。`negative_prompt` は保護）を自動上書きします。入力が別ノードへリンクされている場合は、`ComfySwitchNode`（有効分岐側）・`PreviewAny`・`StringConcatenate`（トリガートークン側の `string_a` を保持し `string_b` 側を優先）・`DeepTranslatorTextNode`・`PrimitiveString*` を上流へ安全に辿って末端の文字列を更新します。
+  - **`seed`**: リンク（配列）になっていない `inputs.seed` / `inputs.noise_seed` を整数値で上書きします。
+  - **`paramsJson`**: `{"<nodeId>": {"<inputKey>": <value>}}` 形式の JSON 文字列で、任意ノードの入力をマージ上書きできます。適用順は `prompt` → `seed` → `paramsJson`（後勝ち）です。ネガティブプロンプトの変更、上記以外のカスタムテキストノード、ステップ数・解像度・LoRA 強度などの調整には `paramsJson` を使用してください。
+    ```json
+    {
+      "6": { "text": "1girl, solo, sunset sky" },
+      "7": { "text": "lowres, blurry" },
+      "3": { "steps": 24, "cfg": 5.5 }
+    }
+    ```
+- **`job_wait_fetch` の 45 秒分割ポーリング運用**
+  - MCP クライアント側の一般的なリクエストタイムアウト（約 60 秒）を回避するため、`job_wait_fetch` の既定 `timeoutMs` は `45000` ms に設定されています。
+  - 初回モデルロード込みの生成など 45 秒を超える長時間ジョブでは、`timeoutMs` 経過時点でエラーにせず現在の `running` 状態を返却します。未完了の場合は同じ `jobId` で `job_wait_fetch` を再呼び出しして完了まで分割ポーリングしてください。
 
 ---
 

@@ -51,8 +51,19 @@ Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:8020/healthz"
 Get-Content "$env:USERPROFILE\.config\remote-pc-mcp\server.log" -Tail 30
 ```
 
-## 5. Safe Update / Restart
+## 3. JobRunner & ComfyUI Operational Rules
 
-1. Stop `RemotePcMcp` and any lingering `dist\index.js` / `win-helper.exe` processes.
-2. Run `npx tsc -p tsconfig.json --noEmit`, `npm test`, and `npm run build`.
-3. Run `powershell -ExecutionPolicy Bypass -File .\scripts\restart-task.ps1 -WaitSeconds 15`.
+- **ComfyUI API Format Required (`File -> Export (API)`)**: `ComfyUiJobAdapter` validates `workflowPath` before calling `/prompt`. Standard ComfyUI UI workflow JSONs (with top-level `nodes` arrays) or JSONs without `class_type` nodes are rejected immediately. Always export workflows via `File -> Export (API)` into a directory listed in `JOB_BACKEND_<ID>_WORKFLOW_DIRS`.
+- **`prompt` / `seed` / `paramsJson` Behavior**:
+  - `prompt` updates positive-side `CLIPTextEncode` (`inputs.text`, preserving nodes linked only to `negative` or titled `negative` / `neg`) and `TextEncodeQwenImage21` (`inputs.prompt`, preserving `negative_prompt`). When the encoder input is linked to an upstream node, it safely traverses `ComfySwitchNode` (active branch), `PreviewAny`, `StringConcatenate` (preferring linked input or `string_b` to keep trigger prefixes in `string_a`), `DeepTranslatorTextNode`, and `PrimitiveString*` with cycle protection.
+  - `seed` updates non-linked (non-array) `inputs.seed` / `inputs.noise_seed` values as integers.
+  - `paramsJson` patches arbitrary node inputs as `{"<nodeId>": {"<inputKey>": <value>}}` and is applied last (`prompt` -> `seed` -> `paramsJson`). Use `paramsJson` for negative prompts, other custom text nodes, steps, CFG, LoRA weights, or dimensions.
+- **45s Chunked Polling with `job_wait_fetch`**:
+  - `job_wait_fetch` defaults to `timeoutMs=45000` (below common ~60s MCP client request timeouts).
+  - If a long-running job (such as a cold model load) is still active after `timeoutMs`, `job_wait_fetch` returns the current `running` record instead of failing. Call `job_wait_fetch` again with the same `jobId` until it reaches a terminal state (`succeeded` / `failed` / `cancelled`).
+
+## 4. Safe Update / Restart
+
+1. Run `npx tsc -p tsconfig.json --noEmit` and `npm test`.
+2. Run `powershell -ExecutionPolicy Bypass -File .\scripts\restart-task.ps1 -Build -WaitSeconds 15` (stops `RemotePcMcp` and lingering `dist\index.js` / `win-helper.exe` processes before running `npm run build` to avoid `CS0016`, then restarts the task and verifies `/healthz`).
+   - If building manually instead, stop `RemotePcMcp` and lingering `dist\index.js` / `win-helper.exe` processes first, run `npm run build`, and then run `.\scripts\restart-task.ps1 -WaitSeconds 15`.

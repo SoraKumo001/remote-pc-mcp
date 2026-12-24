@@ -69,6 +69,140 @@ function isNegativeTitle(title?: string): boolean {
   return lower.includes("negative") || /\bneg\b/.test(lower);
 }
 
+function isProtectedPromptTitle(title?: string): boolean {
+  if (!title) return false;
+  const lower = title.toLowerCase();
+  return isNegativeTitle(title) || lower.includes("system prompt") || lower.includes("system_prompt");
+}
+
+interface PromptTarget {
+  node: ComfyWorkflowNode;
+  inputKey: string;
+}
+
+const MAX_PROMPT_LINK_DEPTH = 8;
+
+function resolveUpstreamPromptTarget(
+  workflow: Record<string, ComfyWorkflowNode>,
+  nodeId: string,
+  visited = new Set<string>(),
+  depth = 0,
+): PromptTarget | undefined {
+  if (depth > MAX_PROMPT_LINK_DEPTH || visited.has(nodeId)) return undefined;
+  visited.add(nodeId);
+
+  const node = workflow[nodeId];
+  if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return undefined;
+  if (isProtectedPromptTitle(node._meta?.title)) return undefined;
+
+  const inputs = node.inputs;
+  const classType = node.class_type ?? "";
+
+  const followOrSet = (key: string): PromptTarget | undefined => {
+    const val = inputs[key];
+    if (typeof val === "string") return { node, inputKey: key };
+    const linked = getLinkedNodeId(val);
+    if (linked) return resolveUpstreamPromptTarget(workflow, linked, visited, depth + 1);
+    return undefined;
+  };
+
+  if (classType === "ComfySwitchNode") {
+    const branchKey = inputs.switch === true ? "on_true" : "on_false";
+    return followOrSet(branchKey);
+  }
+
+  if (classType === "PreviewAny") {
+    const linked = getLinkedNodeId(inputs.source);
+    return linked ? resolveUpstreamPromptTarget(workflow, linked, visited, depth + 1) : undefined;
+  }
+
+  if (classType === "StringConcatenate") {
+    const linkedB = getLinkedNodeId(inputs.string_b);
+    if (linkedB) return resolveUpstreamPromptTarget(workflow, linkedB, visited, depth + 1);
+    const linkedA = getLinkedNodeId(inputs.string_a);
+    if (linkedA) return resolveUpstreamPromptTarget(workflow, linkedA, visited, depth + 1);
+    if (typeof inputs.string_b === "string") return { node, inputKey: "string_b" };
+    if (typeof inputs.string_a === "string") return { node, inputKey: "string_a" };
+    return undefined;
+  }
+
+  if (classType === "DeepTranslatorTextNode") {
+    return followOrSet("text");
+  }
+
+  if (classType === "PrimitiveString" || classType === "PrimitiveStringMultiline") {
+    return followOrSet("value");
+  }
+
+  return undefined;
+}
+
+function applyComfyPromptOverride(workflow: Record<string, ComfyWorkflowNode>, promptText: string): void {
+  const positiveRefs = new Set<string>();
+  const negativeRefs = new Set<string>();
+  for (const node of Object.values(workflow)) {
+    if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") continue;
+    for (const [key, val] of Object.entries(node.inputs)) {
+      const linkedId = getLinkedNodeId(val);
+      if (!linkedId) continue;
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.includes("negative")) {
+        negativeRefs.add(linkedId);
+      } else if (lowerKey.includes("positive")) {
+        positiveRefs.add(linkedId);
+      }
+    }
+  }
+
+  const isNegativeNode = (nodeId: string, node: ComfyWorkflowNode) => {
+    const linkedOnlyNegative = negativeRefs.has(nodeId) && !positiveRefs.has(nodeId);
+    return linkedOnlyNegative || isNegativeTitle(node._meta?.title);
+  };
+
+  const encoderTargets: Array<{ nodeId: string; node: ComfyWorkflowNode; inputKey: string }> = [];
+
+  // 1. Qwen 2.1 text encoders (prompt key only; negative_prompt is preserved)
+  for (const [nodeId, node] of Object.entries(workflow)) {
+    if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") continue;
+    if (node.class_type === "TextEncodeQwenImage21" && "prompt" in node.inputs) {
+      encoderTargets.push({ nodeId, node, inputKey: "prompt" });
+    }
+  }
+
+  // 2. Standard CLIPTextEncode nodes (positive side only)
+  const clipNodes = Object.entries(workflow).filter(([, node]) => {
+    if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return false;
+    return node.class_type === "CLIPTextEncode" && "text" in node.inputs;
+  });
+  const positiveLinkedClipNodes = clipNodes.filter(
+    ([nodeId, node]) => positiveRefs.has(nodeId) && !isNegativeNode(nodeId, node),
+  );
+  const selectedClipNodes =
+    positiveLinkedClipNodes.length > 0
+      ? positiveLinkedClipNodes
+      : clipNodes.filter(([nodeId, node]) => !isNegativeNode(nodeId, node));
+
+  for (const [nodeId, node] of selectedClipNodes) {
+    encoderTargets.push({ nodeId, node, inputKey: "text" });
+  }
+
+  for (const { node, inputKey } of encoderTargets) {
+    if (!node.inputs) continue;
+    const current = node.inputs[inputKey];
+    if (typeof current === "string") {
+      node.inputs[inputKey] = promptText;
+      continue;
+    }
+    const linkedId = getLinkedNodeId(current);
+    if (linkedId) {
+      const resolved = resolveUpstreamPromptTarget(workflow, linkedId);
+      if (resolved && resolved.node.inputs) {
+        resolved.node.inputs[resolved.inputKey] = promptText;
+      }
+    }
+  }
+}
+
 function formatComfyExecutionError(entry: ComfyHistoryEntry): string {
   const messages = entry.status?.messages;
   if (Array.isArray(messages)) {
@@ -141,45 +275,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
     }
 
     if (typeof input.prompt === "string") {
-      const positiveRefs = new Set<string>();
-      const negativeRefs = new Set<string>();
-      for (const node of Object.values(workflow)) {
-        if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") continue;
-        for (const [key, val] of Object.entries(node.inputs)) {
-          const linkedId = getLinkedNodeId(val);
-          if (!linkedId) continue;
-          const lowerKey = key.toLowerCase();
-          if (lowerKey.includes("negative")) {
-            negativeRefs.add(linkedId);
-          } else if (lowerKey.includes("positive")) {
-            positiveRefs.add(linkedId);
-          }
-        }
-      }
-
-      const clipNodes = Object.entries(workflow).filter(([, node]) => {
-        if (!node || typeof node !== "object") return false;
-        return node.class_type === "CLIPTextEncode" && node.inputs && typeof node.inputs.text === "string";
-      });
-
-      const isNegativeNode = (nodeId: string, node: ComfyWorkflowNode) => {
-        const linkedOnlyNegative = negativeRefs.has(nodeId) && !positiveRefs.has(nodeId);
-        return linkedOnlyNegative || isNegativeTitle(node._meta?.title);
-      };
-
-      const positiveLinkedClipNodes = clipNodes.filter(
-        ([nodeId, node]) => positiveRefs.has(nodeId) && !isNegativeNode(nodeId, node),
-      );
-      const targets =
-        positiveLinkedClipNodes.length > 0
-          ? positiveLinkedClipNodes
-          : clipNodes.filter(([nodeId, node]) => !isNegativeNode(nodeId, node));
-
-      for (const [, node] of targets) {
-        if (node.inputs) {
-          node.inputs.text = input.prompt;
-        }
-      }
+      applyComfyPromptOverride(workflow, input.prompt);
     }
 
     if (typeof input.seed === "number" && Number.isFinite(input.seed)) {
