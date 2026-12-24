@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { JobBackendConfig } from "../../config.js";
-import type { JobAdapter, JobArtifact, JobRecord, JobSubmitInput } from "../types.js";
+import type { JobAdapter, JobArtifact, JobArtifactPolicy, JobRecord, JobSubmitInput } from "../types.js";
 
 interface HttpJobResponse {
   jobId?: string;
@@ -44,6 +44,53 @@ export class HttpJobAdapter implements JobAdapter {
     return parsed;
   }
 
+  private async fetchSafeArtifact(
+    backend: JobBackendConfig,
+    artifactUrl: string,
+    artifactName: string | undefined,
+    outputDir: string,
+    externalId: string,
+    policy: JobArtifactPolicy | undefined,
+    signal: AbortSignal,
+  ): Promise<JobArtifact | undefined> {
+    const artUrl = this.parseAllowedUrl(backend, artifactUrl);
+    const rawName = path.basename(artifactName || artUrl.pathname || `${externalId}.bin`);
+    const safeName = rawName || `${externalId}.bin`;
+    const ext = path.extname(safeName).toLowerCase();
+
+    if (policy && !policy.allowedExts.has(ext)) {
+      return undefined;
+    }
+
+    const artRes = await fetch(artUrl, { signal });
+    if (!artRes.ok) return undefined;
+
+    if (policy) {
+      const contentLengthHeader = artRes.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declaredLen = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLen) && declaredLen > policy.maxArtifactBytes) {
+          return undefined;
+        }
+      }
+    }
+
+    const buf = Buffer.from(await artRes.arrayBuffer());
+    if (policy && buf.byteLength > policy.maxArtifactBytes) {
+      return undefined;
+    }
+
+    fs.mkdirSync(outputDir, { recursive: true });
+    const dstPath = path.join(outputDir, safeName);
+    fs.writeFileSync(dstPath, buf);
+    return {
+      name: safeName,
+      path: dstPath,
+      sizeBytes: buf.byteLength,
+      mimeType: guessMime(ext),
+    };
+  }
+
   async checkStatus(backend: JobBackendConfig, signal: AbortSignal) {
     if (!backend.baseUrl) {
       return { reachable: false, error: "Missing baseUrl" };
@@ -64,6 +111,7 @@ export class HttpJobAdapter implements JobAdapter {
     resolvedWorkflowPath: string | undefined,
     resolvedOutputDir: string,
     signal: AbortSignal,
+    artifactPolicy?: JobArtifactPolicy,
   ) {
     if (!backend.baseUrl) throw new Error("HTTP backend missing baseUrl");
     const baseUrl = this.parseAllowedUrl(backend, backend.baseUrl);
@@ -96,35 +144,42 @@ export class HttpJobAdapter implements JobAdapter {
     const artifacts: JobArtifact[] = [];
 
     if (data.artifactUrl) {
-      const artUrl = this.parseAllowedUrl(backend, data.artifactUrl);
-      const artRes = await fetch(artUrl, { signal });
-      if (artRes.ok) {
-        const buf = Buffer.from(await artRes.arrayBuffer());
-        const rawName = path.basename(data.artifactName || artUrl.pathname || `${externalId}.bin`);
-        const safeName = rawName || `${externalId}.bin`;
-        fs.mkdirSync(resolvedOutputDir, { recursive: true });
-        const dstPath = path.join(resolvedOutputDir, safeName);
-        fs.writeFileSync(dstPath, buf);
-        artifacts.push({
-          name: safeName,
-          path: dstPath,
-          sizeBytes: buf.byteLength,
-          mimeType: guessMime(path.extname(safeName)),
-        });
+      const artifact = await this.fetchSafeArtifact(
+        backend,
+        data.artifactUrl,
+        data.artifactName,
+        resolvedOutputDir,
+        externalId,
+        artifactPolicy,
+        signal,
+      );
+      if (artifact) {
+        artifacts.push(artifact);
       }
     }
 
     const statusLower = data.status?.toLowerCase() ?? "";
     const isDone = Boolean(data.done) || statusLower === "succeeded" || statusLower === "failed" || artifacts.length > 0;
+    const failed = Boolean(data.failed) || statusLower === "failed";
     if (isDone) {
       this.completed.set(externalId, {
-        failed: Boolean(data.failed) || statusLower === "failed",
+        failed,
         error: data.error,
         artifacts,
       });
+      if (this.completed.size > 200) {
+        const oldestKey = this.completed.keys().next().value;
+        if (oldestKey !== undefined) this.completed.delete(oldestKey);
+      }
     }
 
-    return { externalId, artifacts: isDone ? artifacts : undefined };
+    return {
+      externalId,
+      done: isDone,
+      failed: isDone ? failed : undefined,
+      error: isDone ? data.error : undefined,
+      artifacts: isDone ? artifacts : undefined,
+    };
   }
 
   async pollAndFetch(
@@ -165,18 +220,17 @@ export class HttpJobAdapter implements JobAdapter {
     const data = (await res.json()) as HttpJobResponse;
     const artifacts: JobArtifact[] = [];
     if (data.artifactUrl) {
-      const artUrl = this.parseAllowedUrl(backend, data.artifactUrl);
-      const artRes = await fetch(artUrl, { signal });
-      if (artRes.ok) {
-        const buf = Buffer.from(await artRes.arrayBuffer());
-        const safeName = path.basename(data.artifactName || artUrl.pathname || `${record.externalId}.bin`);
-        const ext = path.extname(safeName).toLowerCase();
-        if (allowedExts.has(ext) && buf.byteLength <= maxArtifactBytes) {
-          fs.mkdirSync(record.outputDir, { recursive: true });
-          const dstPath = path.join(record.outputDir, safeName);
-          fs.writeFileSync(dstPath, buf);
-          artifacts.push({ name: safeName, path: dstPath, sizeBytes: buf.byteLength, mimeType: guessMime(ext) });
-        }
+      const artifact = await this.fetchSafeArtifact(
+        backend,
+        data.artifactUrl,
+        data.artifactName,
+        record.outputDir,
+        record.externalId,
+        { allowedExts, maxArtifactBytes },
+        signal,
+      );
+      if (artifact) {
+        artifacts.push(artifact);
       }
     }
 

@@ -218,10 +218,11 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | ツール | スコープ | 説明 |
 |---|---|---|
 | `job_policy` | `mcp:read` | 有効状態・Read-Only・同時実行上限・アーティファクト上限・許可拡張子・登録バックエンド一覧を秘匿情報なしで照会 |
-| `job_status` | `mcp:read` | 指定バックエンド（`backendId`）の稼働・キュー状態、または追跡中 `jobId` の状態・進捗・成果物一覧を取得 |
-| `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `paramsJson` / `args` / `outputDir`） |
+| `job_status` | `mcp:read` | 指定バックエンド（`backendId`）の稼働・キュー状態、追跡中 `jobId` の詳細、または追跡中ジョブ一覧（`includeJobs=true` / `state` / `limit`）を取得 |
+| `job_workflows` | `mcp:read` | 許可済み `workflowDirs` 配下のワークフロー JSON 一覧と形式判定（`comfy_api` / `comfy_ui` / `json` / `invalid`）を取得（`apiOnly=true` で実行可能 API 形式のみ抽出） |
+| `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `inputImage` / `inputImages` / `paramsJson` / `args` / `outputDir`） |
 | `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機（既定 `timeoutMs=45000` ms）し、許可拡張子・サイズ上限内の成果物を保存・返却。未完了時は `running` を返すため再呼び出しで分割ポーリング可能 |
-| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了含む）および完了済みジョブレコードの整理 |
+| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断含む）および完了済みジョブレコードの整理 |
 
 ## 提供ツール（ポリシー・機能照会）
 
@@ -285,6 +286,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `JOB_BACKEND_<ID>_ARGS_PREFIX` | `""` | `cli` 実行時に先頭固定で付与する引数（カンマ区切り） |
 | `JOB_BACKEND_<ID>_WORKFLOW_DIRS` | `""` | `workflowPath` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
 | `JOB_BACKEND_<ID>_OUTPUT_ROOTS` | `<MCP_PROXY_CONF>/jobs` | `outputDir` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
+| `JOB_BACKEND_<ID>_INPUT_ROOTS` | `""` | ComfyUI `inputImage` / `inputImages` でアップロードを許可する追加ローカル入力ルート一覧（カンマ区切り。未指定でも該当バックエンドの `OUTPUT_ROOTS` 配下は自動許可） |
 | `JOB_BACKEND_<ID>_TIMEOUT_MS` | `180000` | ジョブ実行タイムアウト（ミリ秒、最小 `1000`） |
 
 設定例（PowerShell、`JOB_BACKENDS` を設定すれば `ENABLE_JOB_RUNNER` 未指定でも自動有効になります）:
@@ -312,11 +314,12 @@ $env:JOB_BACKEND_ILLUGEN_CLI_OUTPUT_ROOTS = "C:\work\outputs\bench"
 
 - **ワークフローは API 形式（`File -> Export (API)`）が必須**
   - `workflowPath` に指定する JSON は ComfyUI の **API 形式**（各ノード ID をキーに `class_type` と `inputs` を持つオブジェクト）である必要があります。
-  - 通常の保存で出力される UI 形式 JSON（トップレベルに `nodes` 配列を持つ形式）は `/prompt` 送信前に検証エラーで拒否されます。ComfyUI のメニューから `File -> Export (API)` で書き出した JSON を `WORKFLOW_DIRS` 配下に配置してください。
-- **`prompt` / `seed` / `paramsJson` の使い分け**
+  - 通常の保存で出力される UI 形式 JSON（トップレベルに `nodes` 配列を持つ形式）は `/prompt` 送信前に検証エラーで拒否されます。ComfyUI のメニューから `File -> Export (API)` で書き出した JSON を `WORKFLOW_DIRS` 配下に配置してください。利用可能なワークフローは `job_workflows(backendId="comfy_local", apiOnly=true)` で一覧取得できます。
+- **`prompt` / `seed` / `inputImage(s)` / `paramsJson` の使い分け**
   - **`prompt`**: `CLIPTextEncode`（`inputs.text`、ポジティブ側のみ。`negative` 入力のみにリンクされたノードや `_meta.title` に `negative` / `neg` を含むノードは保護）および `TextEncodeQwenImage21`（`inputs.prompt` のみ。`negative_prompt` は保護）を自動上書きします。入力が別ノードへリンクされている場合は、`ComfySwitchNode`（有効分岐側）・`PreviewAny`・`StringConcatenate`（トリガートークン側の `string_a` を保持し `string_b` 側を優先）・`DeepTranslatorTextNode`・`PrimitiveString*` を上流へ安全に辿って末端の文字列を更新します。
   - **`seed`**: リンク（配列）になっていない `inputs.seed` / `inputs.noise_seed` を整数値で上書きします。
-  - **`paramsJson`**: `{"<nodeId>": {"<inputKey>": <value>}}` 形式の JSON 文字列で、任意ノードの入力をマージ上書きできます。適用順は `prompt` → `seed` → `paramsJson`（後勝ち）です。ネガティブプロンプトの変更、上記以外のカスタムテキストノード、ステップ数・解像度・LoRA 強度などの調整には `paramsJson` を使用してください。
+  - **`inputImage` / `inputImages`**: ローカル画像ファイル（該当バックエンドの `INPUT_ROOTS` または `OUTPUT_ROOTS` 配下、許可画像拡張子・`JOB_RUNNER_MAX_ARTIFACT_BYTES` 以内）を ComfyUI の `POST /upload/image`（`subfolder="remote_pc_mcp"`）へ自動アップロードし、ワークフローの `LoadImage` ノードへバインドします。単一画像なら `inputImage`（未リンクの `LoadImage` へ自動割り当て）、複数画像なら `inputImages: { "<nodeId>": "<localPath>" }` でノード ID 指定できます（T2I 生成出力をそのまま編集ワークフローへ渡す連結運用が可能）。
+  - **`paramsJson`**: `{"<nodeId>": {"<inputKey>": <value>}}` 形式の JSON 文字列で、任意ノードの入力をマージ上書きできます。適用順は `prompt` → `seed` → `inputImage(s)` → `paramsJson`（後勝ち）です。ネガティブプロンプトの変更、上記以外のカスタムテキストノード、ステップ数・解像度・LoRA 強度などの調整には `paramsJson` を使用してください。
     ```json
     {
       "6": { "text": "1girl, solo, sunset sky" },

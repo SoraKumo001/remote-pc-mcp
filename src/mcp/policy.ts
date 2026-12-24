@@ -35,6 +35,7 @@ export function buildServerPolicy(deps: BuildServerPolicyDeps) {
         allowedHosts: [...b.allowedHosts],
         workflowDirsCount: b.workflowDirs.length,
         outputRootsCount: b.outputRoots.length,
+        inputRootsCount: b.inputRoots?.length ?? 0,
       }));
 
   return {

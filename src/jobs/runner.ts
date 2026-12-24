@@ -7,7 +7,46 @@ import type { KillSwitch } from "../safety/killSwitch.js";
 import { LocalCliJobAdapter } from "./adapters/cli.js";
 import { ComfyUiJobAdapter } from "./adapters/comfyui.js";
 import { HttpJobAdapter } from "./adapters/http.js";
-import type { BackendStatus, JobAdapter, JobRecord, JobSubmitInput } from "./types.js";
+import type {
+  BackendStatus,
+  JobAdapter,
+  JobListOptions,
+  JobRecord,
+  JobSubmitInput,
+  WorkflowEntry,
+  WorkflowFormat,
+} from "./types.js";
+
+const ALLOWED_INPUT_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]);
+const MAX_WORKFLOW_INSPECT_BYTES = 5 * 1024 * 1024;
+const MAX_WORKFLOW_SCAN_DEPTH = 3;
+
+function inspectWorkflowFormat(
+  filePath: string,
+  sizeBytes: number,
+  kind: JobBackendConfig["kind"],
+): WorkflowFormat {
+  if (sizeBytes > MAX_WORKFLOW_INSPECT_BYTES) return "json";
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (kind !== "comfyui") return "json";
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "invalid";
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.nodes)) return "comfy_ui";
+    const hasApiNode = Object.values(obj).some(
+      (v) =>
+        Boolean(
+          v &&
+            typeof v === "object" &&
+            !Array.isArray(v) &&
+            typeof (v as { class_type?: unknown }).class_type === "string",
+        ),
+    );
+    return hasApiNode ? "comfy_api" : "json";
+  } catch {
+    return "invalid";
+  }
+}
 
 function isWithinAllowedRoots(candidatePath: string, roots: string[]): boolean {
   if (roots.length === 0) return false;
@@ -101,7 +140,141 @@ export class JobRunner {
       allowedHosts: [...b.allowedHosts],
       workflowDirsCount: b.workflowDirs.length,
       outputRootsCount: b.outputRoots.length,
+      inputRootsCount: b.inputRoots?.length ?? 0,
     }));
+  }
+
+  listJobs(options?: JobListOptions): { jobs: JobRecord[]; activeCount: number; totalCount: number } {
+    const all = [...this.jobs.values()];
+    const activeCount = all.filter((j) => j.state === "queued" || j.state === "running").length;
+    const totalCount = all.length;
+
+    const filterBackend = options?.backendId?.trim().toLowerCase();
+    const filterState = options?.state;
+    const limit = Math.min(200, Math.max(1, Math.trunc(options?.limit ?? 50)));
+
+    const filtered = all
+      .reverse()
+      .filter((rec) => {
+        if (filterBackend && rec.backendId.toLowerCase() !== filterBackend) return false;
+        if (filterState && rec.state !== filterState) return false;
+        return true;
+      })
+      .slice(0, limit);
+
+    return { jobs: filtered, activeCount, totalCount };
+  }
+
+  listWorkflows(options?: {
+    backendId?: string;
+    apiOnly?: boolean;
+    maxResults?: number;
+  }): WorkflowEntry[] {
+    const targets = options?.backendId
+      ? [this.getBackend(options.backendId)]
+      : [...this.config.jobRunner.backends.values()].filter((b) => b.enabled);
+
+    const apiOnly = Boolean(options?.apiOnly);
+    const maxResults = Math.min(500, Math.max(1, Math.trunc(options?.maxResults ?? 100)));
+    const results: WorkflowEntry[] = [];
+
+    for (const backend of targets) {
+      if (backend.workflowDirs.length === 0) continue;
+      const seenPaths = new Set<string>();
+
+      const walk = (rootDir: string, currentDir: string, depth: number) => {
+        if (depth > MAX_WORKFLOW_SCAN_DEPTH || results.length >= maxResults) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(currentDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const ent of entries) {
+          if (results.length >= maxResults) return;
+          if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
+          const full = path.join(currentDir, ent.name);
+          if (ent.isDirectory()) {
+            if (isWithinAllowedRoots(full, backend.workflowDirs)) {
+              walk(rootDir, full, depth + 1);
+            }
+            continue;
+          }
+          if (!ent.isFile() && !ent.isSymbolicLink()) continue;
+          if (path.extname(ent.name).toLowerCase() !== ".json") continue;
+          if (!isWithinAllowedRoots(full, backend.workflowDirs)) continue;
+
+          let realPath: string;
+          let st: fs.Stats;
+          try {
+            realPath = fs.realpathSync(full);
+            st = fs.statSync(realPath);
+          } catch {
+            continue;
+          }
+          if (!st.isFile()) continue;
+
+          const dedupKey = realPath.toLowerCase();
+          if (seenPaths.has(dedupKey)) continue;
+          seenPaths.add(dedupKey);
+
+          const format = inspectWorkflowFormat(realPath, st.size, backend.kind);
+          if (apiOnly && format !== "comfy_api") continue;
+
+          const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+          results.push({
+            backendId: backend.id,
+            name: ent.name,
+            relativePath: rel,
+            path: full,
+            sizeBytes: st.size,
+            format,
+          });
+        }
+      };
+
+      for (const wfDir of backend.workflowDirs) {
+        if (!fs.existsSync(wfDir)) continue;
+        walk(wfDir, wfDir, 0);
+      }
+    }
+
+    return results;
+  }
+
+  private resolveValidatedInputImage(rawPath: string, backend: JobBackendConfig): string {
+    const allowedRoots = [...(backend.inputRoots ?? []), ...backend.outputRoots];
+    const resolved = path.resolve(rawPath);
+    if (!isWithinAllowedRoots(resolved, allowedRoots)) {
+      throw new Error(
+        `Input image path is outside allowed inputRoots/outputRoots for backend '${backend.id}'.`,
+      );
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Input image file not found: ${resolved}`);
+    }
+    const realPath = fs.realpathSync(resolved);
+    if (!isWithinAllowedRoots(realPath, allowedRoots)) {
+      throw new Error(
+        `Input image path is outside allowed inputRoots/outputRoots for backend '${backend.id}'.`,
+      );
+    }
+    const st = fs.statSync(realPath);
+    if (!st.isFile()) {
+      throw new Error(`Input image path is not a file: ${resolved}`);
+    }
+    const ext = path.extname(realPath).toLowerCase();
+    if (!ALLOWED_INPUT_IMAGE_EXTS.has(ext)) {
+      throw new Error(`Disallowed input image extension '${ext || "(none)"}' for backend '${backend.id}'.`);
+    }
+    if (st.size > this.config.jobRunner.maxArtifactBytes) {
+      throw new Error(
+        `Input image exceeds max size limit (${this.config.jobRunner.maxArtifactBytes} bytes): ${path.basename(realPath)}`,
+      );
+    }
+    return realPath;
   }
 
   private getBackend(backendId: string): JobBackendConfig {
@@ -122,6 +295,8 @@ export class JobRunner {
   }
 
   private summarizePayload(input: JobSubmitInput): Record<string, unknown> {
+    const inputImageCount =
+      (input.inputImage ? 1 : 0) + (input.inputImages ? Object.keys(input.inputImages).length : 0);
     if (this.config.jobRunner.auditPayload) {
       return {
         backendId: input.backendId,
@@ -129,6 +304,8 @@ export class JobRunner {
         prompt: input.prompt,
         seed: input.seed,
         args: input.args,
+        inputImage: input.inputImage,
+        inputImages: input.inputImages,
       };
     }
     const digest = (s?: string) =>
@@ -140,6 +317,7 @@ export class JobRunner {
       promptSha12: digest(input.prompt),
       seed: input.seed,
       argsCount: input.args?.length ?? 0,
+      inputImageCount,
     };
   }
 
@@ -217,6 +395,33 @@ export class JobRunner {
       throw new Error(`Output directory is outside allowed outputRoots for backend '${backend.id}'.`);
     }
 
+    const hasInputImages =
+      Boolean(input.inputImage) ||
+      Boolean(input.inputImages && Object.keys(input.inputImages).length > 0);
+    let normalizedInput: JobSubmitInput = input;
+    if (hasInputImages) {
+      if (backend.kind !== "comfyui") {
+        throw new Error(
+          `inputImage/inputImages is only supported on 'comfyui' backends (got '${backend.kind}').`,
+        );
+      }
+      const resolvedInputImage = input.inputImage
+        ? this.resolveValidatedInputImage(input.inputImage, backend)
+        : undefined;
+      let resolvedInputImages: Record<string, string> | undefined;
+      if (input.inputImages && Object.keys(input.inputImages).length > 0) {
+        resolvedInputImages = {};
+        for (const [nodeId, rawPath] of Object.entries(input.inputImages)) {
+          resolvedInputImages[nodeId] = this.resolveValidatedInputImage(rawPath, backend);
+        }
+      }
+      normalizedInput = {
+        ...input,
+        inputImage: resolvedInputImage,
+        inputImages: resolvedInputImages,
+      };
+    }
+
     const now = new Date().toISOString();
     const record: JobRecord = {
       jobId,
@@ -238,22 +443,40 @@ export class JobRunner {
 
     try {
       const adapter = this.getAdapter(backend);
-      const res = await adapter.submit(backend, input, resolvedWorkflowPath, resolvedOutputDir, ac.signal);
+      const res = await adapter.submit(
+        backend,
+        normalizedInput,
+        resolvedWorkflowPath,
+        resolvedOutputDir,
+        ac.signal,
+        {
+          allowedExts: this.config.jobRunner.allowedArtifactExts,
+          maxArtifactBytes: this.config.jobRunner.maxArtifactBytes,
+        },
+      );
       record.externalId = res.externalId;
       record.stdoutTail = res.stdoutTail;
       record.updatedAt = new Date().toISOString();
-      if (res.artifacts && res.artifacts.length > 0) {
-        record.artifacts = res.artifacts;
-        record.state = "succeeded";
+
+      if (ac.signal.aborted) {
+        await adapter.cancel?.(backend, record).catch(() => {});
+        record.state = "cancelled";
+        record.error = record.error ?? "Cancelled during submit";
+      } else if (res.done || (res.artifacts && res.artifacts.length > 0)) {
+        record.artifacts = res.artifacts ?? [];
+        record.state = res.failed ? "failed" : "succeeded";
+        record.error = res.error;
         record.progress = 100;
       }
+
       this.persistHistory();
       this.audit.log({
         tool: "job_submit",
-        ok: true,
+        ok: record.state !== "failed",
         actor,
         sessionId,
         details: { jobId, ...this.summarizePayload(input) },
+        error: record.error,
       });
       return record;
     } catch (err) {
@@ -298,6 +521,9 @@ export class JobRunner {
     const deadline = Date.now() + Math.max(1000, Math.min(timeoutMs, backend.timeoutMs));
 
     while (Date.now() < deadline) {
+      if (record.state !== "queued" && record.state !== "running") {
+        break;
+      }
       const ac = new AbortController();
       const t = setTimeout(() => ac.abort(), 10_000);
       try {
@@ -308,8 +534,14 @@ export class JobRunner {
           this.config.jobRunner.maxArtifactBytes,
           ac.signal,
         );
+        if (record.state !== "queued" && record.state !== "running") {
+          break;
+        }
         record.progress = st.progress ?? record.progress;
         record.artifacts = st.artifacts;
+        if (st.stdoutTail !== undefined) {
+          record.stdoutTail = st.stdoutTail;
+        }
         record.updatedAt = new Date().toISOString();
         if (st.done) {
           record.state = st.failed ? "failed" : "succeeded";
@@ -343,10 +575,15 @@ export class JobRunner {
     if (jobId) {
       const ac = this.controllers.get(jobId);
       const rec = this.jobs.get(jobId);
-      if (cancelRunning && ac) ac.abort();
+      if (cancelRunning && ac) {
+        ac.abort();
+        this.controllers.delete(jobId);
+      }
       if (cancelRunning && rec) {
-        const adapter = this.adapters[rec.kind];
-        await adapter?.cancel?.(this.getBackend(rec.backendId), rec).catch(() => {});
+        const backend = this.config.jobRunner.backends.get(rec.backendId);
+        if (backend) {
+          await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
+        }
       }
       if (rec && (rec.state === "queued" || rec.state === "running")) {
         rec.state = "cancelled";
@@ -358,25 +595,43 @@ export class JobRunner {
       return { removed: rec ? 1 : 0 };
     }
 
+    const finishedIds = [...this.jobs.entries()]
+      .filter(([, r]) => r.state !== "queued" && r.state !== "running")
+      .map(([id]) => id);
+
     let cancelled = 0;
+    const cancelledIds: string[] = [];
     if (cancelRunning) {
-      for (const [id, ac] of this.controllers.entries()) {
-        ac.abort();
+      const activeIds = new Set<string>(this.controllers.keys());
+      for (const [id, rec] of this.jobs.entries()) {
+        if (rec.state === "queued" || rec.state === "running") {
+          activeIds.add(id);
+        }
+      }
+      for (const id of activeIds) {
+        const ac = this.controllers.get(id);
+        if (ac) {
+          ac.abort();
+          this.controllers.delete(id);
+        }
         const rec = this.jobs.get(id);
         if (rec) {
           const backend = this.config.jobRunner.backends.get(rec.backendId);
           if (backend) {
             await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
           }
+          if (rec.state === "queued" || rec.state === "running") {
+            rec.state = "cancelled";
+            rec.updatedAt = new Date().toISOString();
+          }
+          cancelledIds.push(id);
         }
         cancelled++;
-        this.controllers.delete(id);
       }
     }
-    const finishedIds = [...this.jobs.entries()]
-      .filter(([, r]) => r.state !== "queued" && r.state !== "running")
-      .map(([id]) => id);
+
     for (const id of finishedIds) this.jobs.delete(id);
+    for (const id of cancelledIds) this.jobs.delete(id);
     this.persistHistory();
     this.audit.log({
       tool: "job_cleanup",
@@ -389,26 +644,33 @@ export class JobRunner {
   }
 
   async forceCleanup(actor = "system", sessionId = "shutdown") {
+    const activeIds = new Set<string>(this.controllers.keys());
+    for (const [id, rec] of this.jobs.entries()) {
+      if (rec.state === "queued" || rec.state === "running") {
+        activeIds.add(id);
+      }
+    }
     let cancelled = 0;
-    for (const [id, ac] of this.controllers.entries()) {
-      ac.abort();
+    for (const id of activeIds) {
+      const ac = this.controllers.get(id);
+      if (ac) {
+        ac.abort();
+        this.controllers.delete(id);
+      }
       const rec = this.jobs.get(id);
       if (rec) {
         const backend = this.config.jobRunner.backends.get(rec.backendId);
         if (backend) {
           await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
         }
+        if (rec.state === "queued" || rec.state === "running") {
+          rec.state = "cancelled";
+          rec.updatedAt = new Date().toISOString();
+        }
       }
       cancelled++;
-      this.controllers.delete(id);
     }
     const totalJobs = this.jobs.size;
-    for (const rec of this.jobs.values()) {
-      if (rec.state === "queued" || rec.state === "running") {
-        rec.state = "cancelled";
-        rec.updatedAt = new Date().toISOString();
-      }
-    }
     if (totalJobs > 0 || fs.existsSync(this.historyFile)) {
       this.persistHistory();
     }

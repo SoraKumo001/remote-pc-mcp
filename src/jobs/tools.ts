@@ -53,12 +53,27 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
 
   server.tool(
     "job_status",
-    "Check status of configured job backends or a tracked jobId.",
+    "Check status of configured job backends, inspect a tracked jobId, or list tracked jobs (set includeJobs=true or state).",
     {
       backendId: z.string().optional().describe("Optional backend ID filter."),
       jobId: z.string().optional().describe("Optional tracked job ID."),
+      includeJobs: z
+        .boolean()
+        .default(false)
+        .describe("When true (or when state is specified), include tracked job records in the response."),
+      state: z
+        .enum(["queued", "running", "succeeded", "failed", "cancelled"])
+        .optional()
+        .describe("Optional job state filter (automatically includes tracked jobs)."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .default(50)
+        .describe("Maximum number of tracked jobs to return (newest first)."),
     },
-    async ({ backendId, jobId }) => {
+    async ({ backendId, jobId, includeJobs, state, limit }) => {
       if (!scopeSet.has("mcp:read") && !scopeSet.has("mcp:write")) {
         return errText("Insufficient scope: requires mcp:read");
       }
@@ -69,6 +84,15 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
           return okText(rec);
         }
         const statuses = await deps.jobRunner.checkAllStatuses(backendId);
+        if (includeJobs || state !== undefined) {
+          const listed = deps.jobRunner.listJobs({ backendId, state, limit });
+          return okText({
+            backends: statuses,
+            activeCount: listed.activeCount,
+            totalCount: listed.totalCount,
+            jobs: listed.jobs,
+          });
+        }
         return okText({ backends: statuses });
       } catch (err) {
         return errText(err instanceof Error ? err.message : String(err));
@@ -77,8 +101,38 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
   );
 
   server.tool(
+    "job_workflows",
+    "List available workflow JSON files inside allowed workflowDirs, including ComfyUI API vs UI format detection.",
+    {
+      backendId: z.string().optional().describe("Optional backend ID filter (e.g. 'comfy_local')."),
+      apiOnly: z
+        .boolean()
+        .default(false)
+        .describe("When true, return only ComfyUI API-format workflows ready for job_submit."),
+      maxResults: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .default(100)
+        .describe("Maximum number of workflow files to return."),
+    },
+    async ({ backendId, apiOnly, maxResults }) => {
+      if (!scopeSet.has("mcp:read") && !scopeSet.has("mcp:write")) {
+        return errText("Insufficient scope: requires mcp:read");
+      }
+      try {
+        const workflows = deps.jobRunner.listWorkflows({ backendId, apiOnly, maxResults });
+        return okText({ count: workflows.length, workflows });
+      } catch (err) {
+        return errText(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.tool(
     "job_submit",
-    "Submit a job to an allowed generic backend (comfyui or cli).",
+    "Submit a job to an allowed generic backend (comfyui, cli, or http).",
     {
       backendId: z.string().describe("Configured backend ID."),
       workflowPath: z.string().optional().describe("Workflow JSON path inside allowed workflowDirs."),
@@ -87,14 +141,22 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
       paramsJson: z.string().optional().describe("Optional JSON object string for per-node input patches."),
       args: z.array(z.string()).max(32).optional().describe("CLI arguments appended after fixedArgsPrefix."),
       outputDir: z.string().optional().describe("Output directory inside allowed outputRoots."),
+      inputImage: z
+        .string()
+        .optional()
+        .describe("Optional local image path (inside inputRoots/outputRoots) to upload to ComfyUI /upload/image and bind to the workflow's LoadImage node."),
+      inputImages: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("Optional map of ComfyUI nodeId -> local image path (inside inputRoots/outputRoots) to upload via /upload/image and bind to each node's image input."),
     },
-    async ({ backendId, workflowPath, prompt, seed, paramsJson, args, outputDir }) => {
+    async ({ backendId, workflowPath, prompt, seed, paramsJson, args, outputDir, inputImage, inputImages }) => {
       if (!scopeSet.has("mcp:write")) {
         return errText("Insufficient scope: job_submit requires mcp:write");
       }
       try {
         const record = await deps.jobRunner.submit(
-          { backendId, workflowPath, prompt, seed, paramsJson, args, outputDir },
+          { backendId, workflowPath, prompt, seed, paramsJson, args, outputDir, inputImage, inputImages },
           deps.actor,
           deps.sessionId,
         );

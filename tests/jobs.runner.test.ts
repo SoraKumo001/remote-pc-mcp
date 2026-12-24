@@ -477,6 +477,7 @@ describe("JobRunner execution, persistence, forceCleanup, and audit redaction", 
     expect(activeRec.state).toBe("running");
 
     const cleanupRes = await runner2.forceCleanup("system", "shutdown");
+    expect(cleanupRes.cancelled).toBe(1);
     expect(cleanupRes.clearedJobs).toBe(3);
     expect(runner2.getJob(activeRec.jobId)).toBeUndefined();
 
@@ -526,17 +527,18 @@ describe("JobRunner execution, persistence, forceCleanup, and audit redaction", 
     expect(badArgRec.state).toBe("failed");
     expect(badArgRec.error).toContain("Disallowed CLI argument");
 
-    // Valid CLI run collects only allowed extensions (.json, not .exe)
+    // Valid CLI run starts asynchronously and collects only allowed extensions (.json, not .exe)
     const targetOut = path.join(outRoot, "run1");
     const okRec = await runner.submit({
       backendId: "node_cli",
       args: [targetOut],
       outputDir: targetOut,
     });
-    expect(okRec.stdoutTail).toContain("cli-done");
+    expect(okRec.state).toBe("running");
 
     const finalRec = await runner.waitAndFetch(okRec.jobId, 5000, 250);
     expect(finalRec.state).toBe("succeeded");
+    expect(finalRec.stdoutTail).toContain("cli-done");
     expect(finalRec.artifacts.map((a) => a.name)).toEqual(["result.json"]);
 
     // Verify registerJobTools scope enforcement (mcp:read allows policy/status, blocks submit/cleanup)
@@ -603,16 +605,220 @@ describe("JobRunner execution, persistence, forceCleanup, and audit redaction", 
     expect(cleanRes).toEqual({ cancelled: 0, removedFinished: 1 });
     expect(runner.getJob(fastRec.jobId)).toBeUndefined();
 
-    // Launch a long-running CLI job and abort it via forceCleanup
-    const runningPromise = runner.submit({ backendId: "sleep_cli" });
-    await new Promise((r) => setTimeout(r, 200));
+    // Launch a long-running CLI job: submit returns immediately (non-blocking) and forceCleanup kills it
+    const submitStart = Date.now();
+    const runningRec = await runner.submit({ backendId: "sleep_cli" });
+    const submitElapsed = Date.now() - submitStart;
+    expect(runningRec.state).toBe("running");
+    expect(submitElapsed).toBeLessThan(5000);
 
     const forced = await runner.forceCleanup("tester", "cancel-test");
     expect(forced.cancelled).toBe(1);
     expect(forced.clearedJobs).toBe(1);
+    expect(runner.getJob(runningRec.jobId)).toBeUndefined();
+  });
 
-    const abortedRec = await runningPromise;
-    expect(abortedRec.state).toBe("cancelled");
+  it("supports async CLI multi-poll, non-zero exit failure reporting, and timeout cancellation", async () => {
+    const dir = makeTempDir("rpc_jobs_cli_async_");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const slowScript = path.join(dir, "slow.mjs");
+    fs.writeFileSync(
+      slowScript,
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        "const outDir = process.argv[2];",
+        'console.log("stage-1");',
+        "setTimeout(() => {",
+        '  fs.mkdirSync(outDir, { recursive: true });',
+        '  fs.writeFileSync(path.join(outDir, "done.json"), JSON.stringify({ ok: true }), "utf8");',
+        '  console.log("stage-2-done");',
+        "}, 1400);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const failScript = path.join(dir, "fail.mjs");
+    fs.writeFileSync(
+      failScript,
+      'console.error("fatal boom"); process.exit(2);\n',
+      "utf8",
+    );
+
+    const slowBackend = makeBackend({
+      id: "slow_cli",
+      kind: "cli",
+      command: process.execPath,
+      fixedArgsPrefix: [slowScript],
+      outputRoots: [outRoot],
+      timeoutMs: 10_000,
+    });
+    const failBackend = makeBackend({
+      id: "fail_cli",
+      kind: "cli",
+      command: process.execPath,
+      fixedArgsPrefix: [failScript],
+      outputRoots: [outRoot],
+      timeoutMs: 10_000,
+    });
+    const timeoutBackend = makeBackend({
+      id: "timeout_cli",
+      kind: "cli",
+      command: process.execPath,
+      fixedArgsPrefix: ["-e", "setTimeout(() => {}, 10000)"],
+      outputRoots: [outRoot],
+      timeoutMs: 1000,
+    });
+
+    const runner = new JobRunner(
+      makeConfig(dir, [slowBackend, failBackend, timeoutBackend], { maxConcurrentJobs: 4 }),
+      new KillSwitch(dir),
+      new AuditLogger(dir, true, false),
+    );
+
+    // 1) Multi-poll async CLI run: submit returns immediately, first short poll stays running, second finishes
+    const targetOut = path.join(outRoot, "slow_run");
+    const submitted = await runner.submit({ backendId: "slow_cli", args: [targetOut], outputDir: targetOut });
+    expect(submitted.state).toBe("running");
+
+    const firstPoll = await runner.waitAndFetch(submitted.jobId, 1000, 250);
+    expect(firstPoll.state).toBe("running");
+
+    const secondPoll = await runner.waitAndFetch(submitted.jobId, 5000, 250);
+    expect(secondPoll.state).toBe("succeeded");
+    expect(secondPoll.stdoutTail).toContain("stage-2-done");
+    expect(secondPoll.artifacts.map((a) => a.name)).toEqual(["done.json"]);
+
+    // 2) Non-zero exit code reports failed state with stderr in stdoutTail
+    const failRec = await runner.submit({ backendId: "fail_cli" });
+    const failDone = await runner.waitAndFetch(failRec.jobId, 5000, 250);
+    expect(failDone.state).toBe("failed");
+    expect(failDone.error).toContain("exited with code 2");
+    expect(failDone.stdoutTail).toContain("fatal boom");
+
+    // 3) Timeout kills CLI process and surfaces timeout error
+    const toRec = await runner.submit({ backendId: "timeout_cli" });
+    await new Promise((r) => setTimeout(r, 1250));
+    const toDone = await runner.waitAndFetch(toRec.jobId, 2000, 250);
+    expect(toDone.state).toBe("failed");
+    expect(toDone.error).toContain("timed out");
+  });
+
+  it("enforces allowedArtifactExts and maxArtifactBytes on synchronous HTTP submit and surfaces sync failures", async () => {
+    const dir = makeTempDir("rpc_jobs_http_sync_policy_");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    let srvBaseUrl = "";
+    let exeDownloads = 0;
+    const { baseUrl } = await startMockHttpServer((req, res, body) => {
+      if (req.url === "/jobs" && req.method === "POST") {
+        const parsed = JSON.parse(body || "{}") as { params?: { mode?: string } };
+        const mode = parsed.params?.mode;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (mode === "bad_ext") {
+          res.end(
+            JSON.stringify({
+              jobId: "sync_bad_ext",
+              status: "succeeded",
+              artifactUrl: `${srvBaseUrl}/artifacts/evil.exe`,
+              artifactName: "evil.exe",
+            }),
+          );
+          return;
+        }
+        if (mode === "too_big") {
+          res.end(
+            JSON.stringify({
+              jobId: "sync_too_big",
+              status: "succeeded",
+              artifactUrl: `${srvBaseUrl}/artifacts/big.json`,
+              artifactName: "big.json",
+            }),
+          );
+          return;
+        }
+        if (mode === "sync_fail") {
+          res.end(
+            JSON.stringify({
+              jobId: "sync_fail",
+              status: "failed",
+              error: "worker rejected payload",
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ jobId: "sync_ok", status: "succeeded" }));
+        return;
+      }
+      if (req.url === "/artifacts/evil.exe") {
+        exeDownloads++;
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end("MZ-disallowed");
+        return;
+      }
+      if (req.url === "/artifacts/big.json") {
+        const payload = JSON.stringify({ data: "x".repeat(4096) });
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(payload)),
+        });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    srvBaseUrl = baseUrl;
+
+    const backend = makeBackend({
+      id: "http_sync",
+      kind: "http",
+      baseUrl,
+      outputRoots: [outRoot],
+    });
+    const runner = new JobRunner(
+      makeConfig(dir, [backend], {
+        maxConcurrentJobs: 4,
+        maxArtifactBytes: 1024,
+        allowedArtifactExts: new Set([".json"]),
+      }),
+      new KillSwitch(dir),
+      new AuditLogger(dir, true, false),
+    );
+
+    // Disallowed extension must not be fetched or written to disk
+    const badExtOut = path.join(outRoot, "bad_ext");
+    const badExtRec = await runner.submit({
+      backendId: "http_sync",
+      paramsJson: JSON.stringify({ mode: "bad_ext" }),
+      outputDir: badExtOut,
+    });
+    expect(badExtRec.state).toBe("succeeded");
+    expect(badExtRec.artifacts).toEqual([]);
+    expect(exeDownloads).toBe(0);
+    expect(fs.existsSync(path.join(badExtOut, "evil.exe"))).toBe(false);
+
+    // Oversized artifact must not be written to disk
+    const bigOut = path.join(outRoot, "too_big");
+    const bigRec = await runner.submit({
+      backendId: "http_sync",
+      paramsJson: JSON.stringify({ mode: "too_big" }),
+      outputDir: bigOut,
+    });
+    expect(bigRec.state).toBe("succeeded");
+    expect(bigRec.artifacts).toEqual([]);
+    expect(fs.existsSync(path.join(bigOut, "big.json"))).toBe(false);
+
+    // Synchronous failure status is immediately reflected on submit
+    const failRec = await runner.submit({
+      backendId: "http_sync",
+      paramsJson: JSON.stringify({ mode: "sync_fail" }),
+    });
+    expect(failRec.state).toBe("failed");
+    expect(failRec.error).toBe("worker rejected payload");
   });
 });
 
@@ -1025,5 +1231,416 @@ describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
+  });
+
+  it("cancels ComfyUI pending jobs via POST /queue delete and running jobs via POST /interrupt in single, bulk, and force cleanup", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_cancel_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const wfPath = path.join(wfDir, "min_api.json");
+    fs.writeFileSync(
+      wfPath,
+      JSON.stringify({ "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "model.safetensors" } } }),
+      "utf8",
+    );
+
+    const queueDeletes: string[][] = [];
+    const interrupts: Array<{ prompt_id?: string }> = [];
+    let nextId = 0;
+    let queueState: { queue_running: unknown[]; queue_pending: unknown[] } = {
+      queue_running: [],
+      queue_pending: [],
+    };
+
+    const { baseUrl } = await startMockHttpServer((req, res, body) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const promptId = `p_cancel_${++nextId}`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: promptId }));
+        return;
+      }
+      if (req.url === "/queue" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(queueState));
+        return;
+      }
+      if (req.url === "/queue" && req.method === "POST") {
+        const parsed = JSON.parse(body || "{}") as { delete?: string[] };
+        if (Array.isArray(parsed.delete)) queueDeletes.push(parsed.delete);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/interrupt" && req.method === "POST") {
+        const parsed = JSON.parse(body || "{}") as { prompt_id?: string };
+        interrupts.push(parsed);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const backend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const runner = new JobRunner(
+      makeConfig(dir, [backend], { maxConcurrentJobs: 2 }),
+      new KillSwitch(dir),
+      new AuditLogger(dir, true, false),
+    );
+
+    // 1) Pending job cancelled by jobId -> POST /queue { delete }, no /interrupt
+    const pendingRec = await runner.submit({ backendId: "comfy_local", workflowPath: wfPath });
+    queueState = {
+      queue_running: [[0, "unrelated_other_prompt"]],
+      queue_pending: [[1, pendingRec.externalId]],
+    };
+    const singleRes = await runner.cleanup(pendingRec.jobId, true);
+    expect(singleRes).toEqual({ removed: 1 });
+    expect(queueDeletes).toEqual([[pendingRec.externalId!]]);
+    expect(interrupts).toEqual([]);
+
+    // 2) Bulk cleanup (no jobId) cancels running job after submit() returned -> POST /interrupt
+    const runningRec = await runner.submit({ backendId: "comfy_local", workflowPath: wfPath });
+    queueState = {
+      queue_running: [[0, runningRec.externalId]],
+      queue_pending: [],
+    };
+    const bulkRes = await runner.cleanup(undefined, true);
+    expect(bulkRes).toEqual({ cancelled: 1, removedFinished: 0 });
+    expect(interrupts).toEqual([{ prompt_id: runningRec.externalId }]);
+    expect(runner.getJob(runningRec.jobId)).toBeUndefined();
+
+    // 3) forceCleanup also invokes ComfyUI cancel for running jobs
+    const forceRec = await runner.submit({ backendId: "comfy_local", workflowPath: wfPath });
+    queueState = {
+      queue_running: [[0, forceRec.externalId]],
+      queue_pending: [],
+    };
+    const forceRes = await runner.forceCleanup("system", "shutdown");
+    expect(forceRes).toEqual({ cancelled: 1, clearedJobs: 1 });
+    expect(interrupts).toEqual([
+      { prompt_id: runningRec.externalId },
+      { prompt_id: forceRec.externalId },
+    ]);
+  });
+
+  it("lists tracked jobs via job_status(includeJobs/state/limit) and discovers workflows via job_workflows(apiOnly)", async () => {
+    const dir = makeTempDir("rpc_jobs_list_wf_");
+    const wfDir = path.join(dir, "workflows");
+    const subDir = path.join(wfDir, "nested");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    // Create sample workflows of various formats
+    const apiWf = path.join(wfDir, "api_t2i.json");
+    fs.writeFileSync(
+      apiWf,
+      JSON.stringify({ "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "m.safetensors" } } }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(wfDir, "ui_graph.json"),
+      JSON.stringify({ id: "u1", nodes: [{ id: 1, type: "KSampler" }], links: [] }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(subDir, "api_edit.json"),
+      JSON.stringify({ "14": { class_type: "LoadImage", inputs: { image: "a.png" } } }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(wfDir, "generic.json"), JSON.stringify({ hello: "world" }), "utf8");
+    fs.writeFileSync(path.join(wfDir, "broken.json"), "{not-valid-json", "utf8");
+    fs.writeFileSync(path.join(wfDir, "notes.txt"), "ignored", "utf8");
+
+    let seq = 0;
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/system_stats") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ system: { os: "nt" } }));
+        return;
+      }
+      if (req.url === "/queue") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
+        return;
+      }
+      if (req.url === "/prompt" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: `plist_${++seq}` }));
+        return;
+      }
+      if (req.url === "/history/plist_1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            plist_1: { status: { status_str: "success", completed: true, messages: [] }, outputs: {} },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const comfyBackend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+    });
+    const config = makeConfig(dir, [comfyBackend], { maxConcurrentJobs: 4 });
+    const killSwitch = new KillSwitch(dir);
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(config, killSwitch, audit);
+
+    // Submit 2 jobs: first succeeds, second stays running
+    const j1 = await runner.submit({ backendId: "comfy_local", workflowPath: apiWf });
+    await runner.waitAndFetch(j1.jobId, 5000, 250);
+    const j2 = await runner.submit({ backendId: "comfy_local", workflowPath: apiWf });
+
+    const server = new McpServer({ name: "jobs-list-test", version: "1.0.0" }, { capabilities: { tools: {} } });
+    registerJobTools(server, { config, jobRunner: runner, killSwitch, audit, scopes: ["mcp:read"] });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "jobs-list-client", version: "1.0.0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // job_status default keeps backwards-compatible { backends } shape
+      const baseRes = await client.callTool({ name: "job_status", arguments: {} });
+      expect(baseRes.isError).toBeFalsy();
+      const baseJson = JSON.parse((baseRes.content as Array<{ text: string }>)[0].text);
+      expect(baseJson.jobs).toBeUndefined();
+      expect(baseJson.backends).toHaveLength(1);
+
+      // job_status(includeJobs=true) returns newest-first jobs with activeCount/totalCount
+      const listRes = await client.callTool({
+        name: "job_status",
+        arguments: { includeJobs: true, limit: 10 },
+      });
+      expect(listRes.isError).toBeFalsy();
+      const listJson = JSON.parse((listRes.content as Array<{ text: string }>)[0].text);
+      expect(listJson.activeCount).toBe(1);
+      expect(listJson.totalCount).toBe(2);
+      expect(listJson.jobs.map((j: JobRecord) => j.jobId)).toEqual([j2.jobId, j1.jobId]);
+
+      // job_status(state="running") filters automatically even without includeJobs
+      const runningRes = await client.callTool({
+        name: "job_status",
+        arguments: { state: "running" },
+      });
+      const runningJson = JSON.parse((runningRes.content as Array<{ text: string }>)[0].text);
+      expect(runningJson.jobs.map((j: JobRecord) => j.jobId)).toEqual([j2.jobId]);
+
+      // job_workflows lists all JSON files with detected formats
+      const allWfRes = await client.callTool({
+        name: "job_workflows",
+        arguments: { backendId: "comfy_local" },
+      });
+      expect(allWfRes.isError).toBeFalsy();
+      const allWfJson = JSON.parse((allWfRes.content as Array<{ text: string }>)[0].text);
+      const formatByRel = new Map(
+        allWfJson.workflows.map((w: { relativePath: string; format: string }) => [w.relativePath, w.format]),
+      );
+      expect(formatByRel.get("api_t2i.json")).toBe("comfy_api");
+      expect(formatByRel.get("nested/api_edit.json")).toBe("comfy_api");
+      expect(formatByRel.get("ui_graph.json")).toBe("comfy_ui");
+      expect(formatByRel.get("generic.json")).toBe("json");
+      expect(formatByRel.get("broken.json")).toBe("invalid");
+      expect(formatByRel.has("notes.txt")).toBe(false);
+
+      // job_workflows(apiOnly=true) returns only ComfyUI API workflows
+      const apiWfRes = await client.callTool({
+        name: "job_workflows",
+        arguments: { backendId: "comfy_local", apiOnly: true },
+      });
+      const apiWfJson = JSON.parse((apiWfRes.content as Array<{ text: string }>)[0].text);
+      expect(apiWfJson.count).toBe(2);
+      expect(apiWfJson.workflows.map((w: { relativePath: string }) => w.relativePath).sort()).toEqual([
+        "api_t2i.json",
+        "nested/api_edit.json",
+      ]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("uploads local images to ComfyUI /upload/image via inputImage/inputImages with dedup and fail-closed checks", async () => {
+    const dir = makeTempDir("rpc_jobs_comfy_upload_");
+    const wfDir = path.join(dir, "wf");
+    const outRoot = path.join(dir, "out");
+    const inRoot = path.join(dir, "in");
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.mkdirSync(outRoot, { recursive: true });
+    fs.mkdirSync(inRoot, { recursive: true });
+
+    const editWfPath = path.join(wfDir, "api_edit.json");
+    fs.writeFileSync(
+      editWfPath,
+      JSON.stringify({
+        "5": {
+          class_type: "TextEncodeQwenImage21",
+          inputs: { prompt: "old", negative_prompt: "" },
+        },
+        "14": {
+          class_type: "LoadImage",
+          inputs: { image: "placeholder.png" },
+        },
+        "15": {
+          class_type: "LoadImage",
+          inputs: { image: "placeholder2.png" },
+        },
+      }),
+      "utf8",
+    );
+
+    const noLoadWfPath = path.join(wfDir, "api_t2i.json");
+    fs.writeFileSync(
+      noLoadWfPath,
+      JSON.stringify({
+        "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "m.safetensors" } },
+      }),
+      "utf8",
+    );
+
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const outImgPath = path.join(outRoot, "generated_secret_name.png");
+    const inImgPath = path.join(inRoot, "ref_style.webp");
+    const outsideImgPath = path.join(dir, "outside.png");
+    const badExtPath = path.join(inRoot, "malware.exe");
+    const bigImgPath = path.join(inRoot, "huge.png");
+
+    fs.writeFileSync(outImgPath, pngHeader);
+    fs.writeFileSync(inImgPath, Buffer.from("RIFFxxxxWEBP"));
+    fs.writeFileSync(outsideImgPath, pngHeader);
+    fs.writeFileSync(badExtPath, "MZ");
+    fs.writeFileSync(bigImgPath, Buffer.alloc(2048, 0x41));
+
+    const uploads: Array<{ filename: string; rawBody: string }> = [];
+    const submittedPrompts: Array<Record<string, { inputs?: Record<string, unknown> }>> = [];
+
+    const { baseUrl } = await startMockHttpServer((req, res, body) => {
+      if (req.url === "/upload/image" && req.method === "POST") {
+        const fnMatch = body.match(/filename="([^"]+)"/);
+        const filename = fnMatch ? fnMatch[1] : "unknown.png";
+        uploads.push({ filename, rawBody: body });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ name: filename, subfolder: "remote_pc_mcp", type: "input" }));
+        return;
+      }
+      if (req.url === "/prompt" && req.method === "POST") {
+        const parsed = JSON.parse(body) as { prompt: Record<string, { inputs?: Record<string, unknown> }> };
+        submittedPrompts.push(parsed.prompt);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: `pup_${submittedPrompts.length}` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const comfyBackend = makeBackend({
+      id: "comfy_local",
+      kind: "comfyui",
+      baseUrl,
+      workflowDirs: [wfDir],
+      outputRoots: [outRoot],
+      inputRoots: [inRoot],
+    });
+    const cliBackend = makeBackend({
+      id: "demo_cli",
+      kind: "cli",
+      command: process.execPath,
+      outputRoots: [outRoot],
+    });
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(
+      makeConfig(dir, [comfyBackend, cliBackend], {
+        maxConcurrentJobs: 6,
+        maxArtifactBytes: 1024,
+        auditPayload: false,
+      }),
+      new KillSwitch(dir),
+      audit,
+    );
+
+    // 1) Fail-closed rejections before hitting /upload/image
+    await expect(
+      runner.submit({ backendId: "comfy_local", workflowPath: editWfPath, inputImage: outsideImgPath }),
+    ).rejects.toThrow("outside allowed inputRoots/outputRoots");
+    await expect(
+      runner.submit({ backendId: "comfy_local", workflowPath: editWfPath, inputImage: badExtPath }),
+    ).rejects.toThrow("Disallowed input image extension");
+    await expect(
+      runner.submit({ backendId: "comfy_local", workflowPath: editWfPath, inputImage: bigImgPath }),
+    ).rejects.toThrow("exceeds max size limit");
+    await expect(
+      runner.submit({ backendId: "demo_cli", inputImage: outImgPath }),
+    ).rejects.toThrow("only supported on 'comfyui' backends");
+
+    // Workflow missing LoadImage fails inside adapter without calling /upload/image
+    const noLoadRec = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: noLoadWfPath,
+      inputImage: outImgPath,
+    });
+    expect(noLoadRec.state).toBe("failed");
+    expect(noLoadRec.error).toContain("no available unlinked LoadImage node");
+
+    // Non-existent target nodeId in inputImages fails before uploading
+    const badNodeRec = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: editWfPath,
+      inputImages: { "999": inImgPath },
+    });
+    expect(badNodeRec.state).toBe("failed");
+    expect(badNodeRec.error).toContain("node '999' does not exist");
+    expect(uploads).toHaveLength(0);
+
+    // 2) Single inputImage from outputRoots auto-binds to lowest unlinked LoadImage ("14")
+    const rec1 = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: editWfPath,
+      prompt: "relight softly",
+      inputImage: outImgPath,
+    });
+    expect(rec1.state).toBe("running");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].filename).toBe("generated_secret_name.png");
+    expect(uploads[0].rawBody).toContain('name="subfolder"');
+    expect(uploads[0].rawBody).toContain("remote_pc_mcp");
+    expect(submittedPrompts[0]["14"].inputs?.image).toBe("remote_pc_mcp/generated_secret_name.png");
+    expect(submittedPrompts[0]["15"].inputs?.image).toBe("placeholder2.png");
+    expect(submittedPrompts[0]["5"].inputs?.prompt).toBe("relight softly");
+
+    // Verify audit redaction hides raw inputImage path and logs inputImageCount
+    const rawAudit = fs.readFileSync(path.join(dir, "audit.jsonl"), "utf8");
+    expect(rawAudit).not.toContain("generated_secret_name.png");
+    const submitAudit = audit.readRecent(10).find((e) => e.tool === "job_submit" && e.ok === true);
+    expect(submitAudit?.details.inputImageCount).toBe(1);
+
+    // 3) Multiple inputImages with identical path deduplicates upload, and paramsJson still overrides last
+    const rec2 = await runner.submit({
+      backendId: "comfy_local",
+      workflowPath: editWfPath,
+      inputImages: { "14": inImgPath, "15": inImgPath },
+      paramsJson: JSON.stringify({ "15": { image: "manual_override.png" } }),
+    });
+    expect(rec2.state).toBe("running");
+    expect(uploads).toHaveLength(2); // only 1 new upload for both nodes 14 & 15
+    expect(uploads[1].filename).toBe("ref_style.webp");
+    expect(submittedPrompts[1]["14"].inputs?.image).toBe("remote_pc_mcp/ref_style.webp");
+    expect(submittedPrompts[1]["15"].inputs?.image).toBe("manual_override.png");
   });
 });

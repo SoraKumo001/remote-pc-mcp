@@ -14,6 +14,7 @@ export interface JobBackendConfig {
   allowedSchemes: Set<string>;
   workflowDirs: string[];
   outputRoots: string[];
+  inputRoots?: string[];
   timeoutMs: number;
   readOnly: boolean;
 }
@@ -243,6 +244,7 @@ export function loadConfig(): AppConfig {
     const workflowDirs = parsePathList(process.env[`JOB_BACKEND_${envKey}_WORKFLOW_DIRS`]);
     const outputRootsRaw = parsePathList(process.env[`JOB_BACKEND_${envKey}_OUTPUT_ROOTS`]);
     const outputRoots = outputRootsRaw.length > 0 ? outputRootsRaw : [defaultJobOutputRoot];
+    const inputRoots = parsePathList(process.env[`JOB_BACKEND_${envKey}_INPUT_ROOTS`]);
     const timeoutMs = Math.max(1000, envInt(`JOB_BACKEND_${envKey}_TIMEOUT_MS`, 180_000));
 
     jobBackends.set(id, {
@@ -256,6 +258,7 @@ export function loadConfig(): AppConfig {
       allowedSchemes,
       workflowDirs,
       outputRoots,
+      inputRoots,
       timeoutMs,
       readOnly,
     });

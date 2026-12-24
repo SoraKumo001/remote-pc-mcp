@@ -53,14 +53,19 @@ Get-Content "$env:USERPROFILE\.config\remote-pc-mcp\server.log" -Tail 30
 
 ## 3. JobRunner & ComfyUI Operational Rules
 
+- **Discovery (`job_workflows` & `job_status`)**:
+  - Use `job_workflows(backendId="comfy_local", apiOnly=true)` to list ready-to-run ComfyUI API workflows inside `JOB_BACKEND_<ID>_WORKFLOW_DIRS`.
+  - Use `job_status(includeJobs=true)` (optionally filtered by `backendId`, `state`, `limit`) to inspect active and recent job history.
 - **ComfyUI API Format Required (`File -> Export (API)`)**: `ComfyUiJobAdapter` validates `workflowPath` before calling `/prompt`. Standard ComfyUI UI workflow JSONs (with top-level `nodes` arrays) or JSONs without `class_type` nodes are rejected immediately. Always export workflows via `File -> Export (API)` into a directory listed in `JOB_BACKEND_<ID>_WORKFLOW_DIRS`.
-- **`prompt` / `seed` / `paramsJson` Behavior**:
+- **`prompt` / `seed` / `inputImage(s)` / `paramsJson` Behavior**:
   - `prompt` updates positive-side `CLIPTextEncode` (`inputs.text`, preserving nodes linked only to `negative` or titled `negative` / `neg`) and `TextEncodeQwenImage21` (`inputs.prompt`, preserving `negative_prompt`). When the encoder input is linked to an upstream node, it safely traverses `ComfySwitchNode` (active branch), `PreviewAny`, `StringConcatenate` (preferring linked input or `string_b` to keep trigger prefixes in `string_a`), `DeepTranslatorTextNode`, and `PrimitiveString*` with cycle protection.
   - `seed` updates non-linked (non-array) `inputs.seed` / `inputs.noise_seed` values as integers.
-  - `paramsJson` patches arbitrary node inputs as `{"<nodeId>": {"<inputKey>": <value>}}` and is applied last (`prompt` -> `seed` -> `paramsJson`). Use `paramsJson` for negative prompts, other custom text nodes, steps, CFG, LoRA weights, or dimensions.
-- **45s Chunked Polling with `job_wait_fetch`**:
-  - `job_wait_fetch` defaults to `timeoutMs=45000` (below common ~60s MCP client request timeouts).
-  - If a long-running job (such as a cold model load) is still active after `timeoutMs`, `job_wait_fetch` returns the current `running` record instead of failing. Call `job_wait_fetch` again with the same `jobId` until it reaches a terminal state (`succeeded` / `failed` / `cancelled`).
+  - `inputImage` / `inputImages` upload local image files (strictly inside `JOB_BACKEND_<ID>_INPUT_ROOTS` or `OUTPUT_ROOTS`) via ComfyUI `POST /upload/image` (`subfolder="remote_pc_mcp"`) and bind the uploaded reference to `LoadImage` nodes (`inputImage` auto-binds the first unlinked `LoadImage`; `inputImages` maps `nodeId -> localPath`).
+  - `paramsJson` patches arbitrary node inputs as `{"<nodeId>": {"<inputKey>": <value>}}` and is applied last (`prompt` -> `seed` -> `inputImage(s)` -> `paramsJson`). Use `paramsJson` for negative prompts, other custom text nodes, steps, CFG, LoRA weights, or dimensions.
+- **Async Execution, Cancellation & 45s Chunked Polling (`job_wait_fetch` / `job_cleanup`)**:
+  - Both `comfyui` and `cli` jobs launch asynchronously on `job_submit` and are monitored with `job_wait_fetch` (default `timeoutMs=45000`, below common ~60s MCP client request timeouts).
+  - If a long-running job is still active after `timeoutMs`, `job_wait_fetch` returns the current `running` record instead of failing. Call `job_wait_fetch` again with the same `jobId` until it reaches a terminal state (`succeeded` / `failed` / `cancelled`).
+  - `job_cleanup` cancels active jobs across single, bulk, and shutdown flows (CLI process-tree termination via `taskkill /T /F`, ComfyUI pending queue deletion via `POST /queue` and running interruption via `POST /interrupt`).
 
 ## 4. Safe Update / Restart
 

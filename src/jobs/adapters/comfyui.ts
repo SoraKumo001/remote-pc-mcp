@@ -26,10 +26,53 @@ function guessMime(ext: string): string {
     case ".jpg":
     case ".jpeg": return "image/jpeg";
     case ".webp": return "image/webp";
+    case ".bmp": return "image/bmp";
+    case ".gif": return "image/gif";
     case ".json": return "application/json";
     case ".html": return "text/html";
     default: return "application/octet-stream";
   }
+}
+
+function compareNodeIds(a: string, b: string): number {
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+  return a.localeCompare(b);
+}
+
+async function uploadComfyInputImage(
+  base: string,
+  filePath: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const buf = fs.readFileSync(filePath);
+  const safeName = path.basename(filePath);
+  const ext = path.extname(safeName).toLowerCase();
+  const form = new FormData();
+  form.append("image", new Blob([buf], { type: guessMime(ext) }), safeName);
+  form.append("type", "input");
+  form.append("subfolder", "remote_pc_mcp");
+  form.append("overwrite", "true");
+
+  const res = await fetch(`${base}/upload/image`, {
+    method: "POST",
+    body: form,
+    signal,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`ComfyUI /upload/image failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as { name?: string; subfolder?: string };
+  if (!data.name || typeof data.name !== "string") {
+    throw new Error("ComfyUI /upload/image did not return uploaded image name");
+  }
+  const sub =
+    typeof data.subfolder === "string"
+      ? data.subfolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+      : "";
+  return sub ? `${sub}/${data.name}` : data.name;
 }
 
 function parseComfyApiWorkflow(rawText: string): Record<string, ComfyWorkflowNode> {
@@ -289,6 +332,58 @@ export class ComfyUiJobAdapter implements JobAdapter {
       }
     }
 
+    const base = backend.baseUrl.replace(/\/+$/, "");
+
+    // Resolve and validate input image targets before uploading
+    const imageAssignments: Array<{ nodeId: string; localPath: string }> = [];
+    const explicitNodeIds = new Set<string>();
+    if (input.inputImages) {
+      for (const [nodeId, localPath] of Object.entries(input.inputImages)) {
+        const target = workflow[nodeId];
+        if (!target || typeof target !== "object") {
+          throw new Error(`inputImages target node '${nodeId}' does not exist in workflow.`);
+        }
+        explicitNodeIds.add(nodeId);
+        imageAssignments.push({ nodeId, localPath });
+      }
+    }
+    if (input.inputImage) {
+      const loadImageIds = Object.entries(workflow)
+        .filter(([nodeId, node]) => {
+          if (explicitNodeIds.has(nodeId)) return false;
+          if (!node || typeof node !== "object") return false;
+          const ct = node.class_type ?? "";
+          if (ct !== "LoadImage" && ct !== "LoadImageMask") return false;
+          const inputs = node.inputs;
+          if (!inputs || typeof inputs !== "object") return true;
+          return !Array.isArray(inputs.image);
+        })
+        .map(([nodeId]) => nodeId)
+        .sort(compareNodeIds);
+      const primaryLoadId = loadImageIds[0];
+      if (!primaryLoadId) {
+        throw new Error(
+          "inputImage was specified, but the workflow has no available unlinked LoadImage node.",
+        );
+      }
+      imageAssignments.unshift({ nodeId: primaryLoadId, localPath: input.inputImage });
+    }
+
+    if (imageAssignments.length > 0) {
+      const uploadCache = new Map<string, string>();
+      for (const { nodeId, localPath } of imageAssignments) {
+        let remoteRef = uploadCache.get(localPath);
+        if (!remoteRef) {
+          remoteRef = await uploadComfyInputImage(base, localPath, signal);
+          uploadCache.set(localPath, remoteRef);
+        }
+        const target = workflow[nodeId];
+        if (target && typeof target === "object") {
+          target.inputs = { ...(target.inputs ?? {}), image: remoteRef };
+        }
+      }
+    }
+
     for (const [nodeId, patch] of Object.entries(extraParams)) {
       const target = workflow[nodeId];
       if (target && typeof target === "object" && patch && typeof patch === "object") {
@@ -296,7 +391,6 @@ export class ComfyUiJobAdapter implements JobAdapter {
       }
     }
 
-    const base = backend.baseUrl.replace(/\/+$/, "");
     const res = await fetch(`${base}/prompt`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -381,5 +475,53 @@ export class ComfyUiJobAdapter implements JobAdapter {
 
     const completed = statusCompleted || artifacts.length > 0;
     return { done: completed, progress: completed ? 100 : 75, artifacts };
+  }
+
+  async cancel(backend: JobBackendConfig, record: JobRecord): Promise<void> {
+    if (!backend.baseUrl || !record.externalId) return;
+    const base = backend.baseUrl.replace(/\/+$/, "");
+    const promptId = record.externalId;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 5000);
+    try {
+      let inRunning = false;
+      let inPending = false;
+      let queueKnown = false;
+
+      try {
+        const qRes = await fetch(`${base}/queue`, { signal: ac.signal });
+        if (qRes.ok) {
+          const qData = (await qRes.json()) as { queue_running?: unknown[]; queue_pending?: unknown[] };
+          const hasPromptId = (items: unknown): boolean =>
+            Array.isArray(items) &&
+            items.some((entry) => Array.isArray(entry) && typeof entry[1] === "string" && entry[1] === promptId);
+          inRunning = hasPromptId(qData.queue_running);
+          inPending = hasPromptId(qData.queue_pending);
+          queueKnown = true;
+        }
+      } catch {
+        // Fallback below: attempt queue deletion without blindly interrupting another job
+      }
+
+      if (inPending || !queueKnown) {
+        await fetch(`${base}/queue`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ delete: [promptId] }),
+          signal: ac.signal,
+        }).catch(() => {});
+      }
+
+      if (inRunning) {
+        await fetch(`${base}/interrupt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt_id: promptId }),
+          signal: ac.signal,
+        }).catch(() => {});
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

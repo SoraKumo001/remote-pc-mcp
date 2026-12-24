@@ -110,6 +110,7 @@ describe("src/mcp/policy.ts", () => {
         allowedHosts: ["localhost"],
         workflowDirsCount: 2,
         outputRootsCount: 1,
+        inputRootsCount: 0,
       },
     ]);
 
@@ -143,6 +144,7 @@ describe("src/mcp/policy.ts", () => {
         allowedHosts: ["localhost"],
         workflowDirsCount: 2,
         outputRootsCount: 1,
+        inputRootsCount: 0,
       },
     ]);
     // Secret file paths and binary paths must not be exposed
@@ -179,6 +181,7 @@ describe("src/mcp/policy.ts", () => {
         allowedHosts: ["127.0.0.1"],
         workflowDirsCount: 0,
         outputRootsCount: 1,
+        inputRootsCount: 0,
       },
     ]);
   });
