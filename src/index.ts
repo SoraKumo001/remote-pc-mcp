@@ -22,6 +22,7 @@ export interface AppInstance {
   server: http.Server;
   config: AppConfig;
   killSwitch: KillSwitch;
+  jobRunner: JobRunner | null;
   close(): Promise<void>;
 }
 
@@ -50,7 +51,10 @@ export async function createApp(
     config.computerUseAuditLog,
     config.computerUseAuditTypeText,
   );
-  const admin = new LocalAdminService({ config, store, killSwitch, audit });
+  const jobRunner: JobRunner | null = config.jobRunner.enableJobs
+    ? new JobRunner(config, killSwitch, audit)
+    : null;
+  const admin = new LocalAdminService({ config, store, killSwitch, audit, jobRunner });
 
   let driver: ComputerDriver | null = null;
   if (customDriver !== undefined) {
@@ -64,10 +68,6 @@ export async function createApp(
     desktopBridge = new DesktopCommanderBridge(config);
     await desktopBridge.start();
   }
-
-  const jobRunner: JobRunner | null = config.jobRunner.enableJobs
-    ? new JobRunner(config, killSwitch, audit)
-    : null;
 
   const sessions = new Map<string, McpSession>();
 
@@ -312,6 +312,7 @@ export async function createApp(
     server,
     config,
     killSwitch,
+    jobRunner,
     async close() {
       for (const s of [...sessions.values()]) {
         await s.dispose();
@@ -322,6 +323,7 @@ export async function createApp(
         } catch {
           // ignore cleanup errors during shutdown
         }
+        jobRunner.dispose();
       }
       await desktopBridge?.stop();
       await driver?.dispose?.();

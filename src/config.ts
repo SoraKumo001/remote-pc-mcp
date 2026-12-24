@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -15,6 +16,8 @@ export interface JobBackendConfig {
   workflowDirs: string[];
   outputRoots: string[];
   inputRoots?: string[];
+  authHeader?: string;
+  authToken?: string;
   timeoutMs: number;
   readOnly: boolean;
 }
@@ -245,6 +248,24 @@ export function loadConfig(): AppConfig {
     const outputRootsRaw = parsePathList(process.env[`JOB_BACKEND_${envKey}_OUTPUT_ROOTS`]);
     const outputRoots = outputRootsRaw.length > 0 ? outputRootsRaw : [defaultJobOutputRoot];
     const inputRoots = parsePathList(process.env[`JOB_BACKEND_${envKey}_INPUT_ROOTS`]);
+    const authHeaderRaw = process.env[`JOB_BACKEND_${envKey}_AUTH_HEADER`]?.trim();
+    const authHeader =
+      authHeaderRaw && /^[A-Za-z0-9-]+$/.test(authHeaderRaw) ? authHeaderRaw : undefined;
+    let authToken = process.env[`JOB_BACKEND_${envKey}_AUTH_TOKEN`]?.trim() || undefined;
+    if (!authToken) {
+      const authTokenFileRaw = process.env[`JOB_BACKEND_${envKey}_AUTH_TOKEN_FILE`]?.trim();
+      if (authTokenFileRaw) {
+        try {
+          const resolvedFile = path.resolve(expandHome(authTokenFileRaw));
+          if (fs.existsSync(resolvedFile)) {
+            const loaded = fs.readFileSync(resolvedFile, "utf8").trim();
+            if (loaded) authToken = loaded;
+          }
+        } catch {
+          // ignore unreadable token file
+        }
+      }
+    }
     const timeoutMs = Math.max(1000, envInt(`JOB_BACKEND_${envKey}_TIMEOUT_MS`, 180_000));
 
     jobBackends.set(id, {
@@ -259,6 +280,8 @@ export function loadConfig(): AppConfig {
       workflowDirs,
       outputRoots,
       inputRoots,
+      authHeader,
+      authToken,
       timeoutMs,
       readOnly,
     });

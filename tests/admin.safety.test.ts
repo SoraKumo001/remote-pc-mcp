@@ -1,10 +1,11 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, type JobBackendConfig } from "../src/config.js";
 import { createApp, type AppInstance } from "../src/index.js";
 import type { ComputerDriver } from "../src/computer/driver.js";
 
@@ -308,5 +309,249 @@ describe("Local Admin, Window Guard, and Allowlisted Launchers", () => {
     });
     expect(okUrl.isError).not.toBe(true);
     expect(driver.openUrl).toHaveBeenCalledWith("https://docs.example.com/guide");
+  });
+
+  it("displays active & historical jobs in /_admin, cancels jobs via admin UI/API, and auto-cancels active jobs on KillSwitch engage & STOP file", async () => {
+    const confDir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-pc-mcp-admin-jobs-"));
+    const outDir = path.join(confDir, "jobs_out");
+    fs.mkdirSync(outDir, { recursive: true });
+
+    let seq = 0;
+    const deletedExternalIds: string[] = [];
+    const workerServer = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        if (req.url === "/health" && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === "/jobs" && req.method === "POST") {
+          const parsed = JSON.parse(body || "{}") as { params?: { done?: boolean } };
+          const id = `adm_ext_${++seq}`;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          if (parsed.params?.done) {
+            res.end(JSON.stringify({ jobId: id, status: "succeeded", done: true }));
+          } else {
+            res.end(JSON.stringify({ jobId: id, status: "running" }));
+          }
+          return;
+        }
+        if (req.url?.startsWith("/jobs/") && req.method === "GET") {
+          const id = decodeURIComponent(req.url.slice("/jobs/".length));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jobId: id, status: "running", progress: 40 }));
+          return;
+        }
+        if (req.url?.startsWith("/jobs/") && req.method === "DELETE") {
+          const id = decodeURIComponent(req.url.slice("/jobs/".length));
+          deletedExternalIds.push(id);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ cancelled: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => workerServer.listen(0, "127.0.0.1", () => resolve()));
+    const workerAddr = workerServer.address();
+    if (!workerAddr || typeof workerAddr === "string") throw new Error("bad worker address");
+    const workerBaseUrl = `http://127.0.0.1:${workerAddr.port}`;
+
+    const httpBackend: JobBackendConfig = {
+      id: "http_worker",
+      kind: "http",
+      enabled: true,
+      baseUrl: workerBaseUrl,
+      fixedArgsPrefix: [],
+      allowedHosts: new Set(["127.0.0.1", "localhost"]),
+      allowedSchemes: new Set(["http"]),
+      workflowDirs: [],
+      outputRoots: [outDir],
+      timeoutMs: 30_000,
+      readOnly: false,
+    };
+    const cliBackend: JobBackendConfig = {
+      id: "sleep_cli",
+      kind: "cli",
+      enabled: true,
+      command: process.execPath,
+      fixedArgsPrefix: ["-e", "setTimeout(() => {}, 30000)"],
+      allowedHosts: new Set(["127.0.0.1"]),
+      allowedSchemes: new Set(["http"]),
+      workflowDirs: [],
+      outputRoots: [outDir],
+      timeoutMs: 30_000,
+      readOnly: false,
+    };
+
+    const cfg = loadConfig();
+    cfg.confDir = confDir;
+    cfg.masterBearerFile = path.join(confDir, "master_bearer");
+    cfg.ownerCodeFile = path.join(confDir, "owner_code");
+    cfg.cookieSecretFile = path.join(confDir, "cookie_secret");
+    cfg.storeFile = path.join(confDir, "store.json");
+    cfg.listenHost = "127.0.0.1";
+    cfg.listenPort = 0;
+    cfg.enableDesktopCommander = false;
+    cfg.jobRunner = {
+      enableJobs: true,
+      jobsReadOnly: false,
+      maxConcurrentJobs: 4,
+      maxArtifactBytes: 1024 * 1024,
+      allowedArtifactExts: new Set([".json", ".png"]),
+      auditPayload: false,
+      backends: new Map<string, JobBackendConfig>([
+        ["http_worker", httpBackend],
+        ["sleep_cli", cliBackend],
+      ]),
+    };
+
+    const app: AppInstance = await createApp(cfg, createMockDriver());
+    await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = app.server.address();
+    if (!addr || typeof addr === "string") throw new Error("bad address");
+    const base = `http://127.0.0.1:${addr.port}`;
+    const master = fs.readFileSync(cfg.masterBearerFile, "utf8").trim();
+
+    cleanups.push(async () => {
+      await app.close();
+      await new Promise<void>((resolve) => workerServer.close(() => resolve()));
+      fs.rmSync(confDir, { recursive: true, force: true });
+    });
+
+    expect(app.jobRunner).not.toBeNull();
+    const runner = app.jobRunner!;
+
+    // Seed 1 finished job + 2 running HTTP jobs
+    const doneJob = await runner.submit({
+      backendId: "http_worker",
+      paramsJson: JSON.stringify({ done: true }),
+    });
+    expect(doneJob.state).toBe("succeeded");
+
+    const active1 = await runner.submit({ backendId: "http_worker" });
+    const active2 = await runner.submit({ backendId: "http_worker" });
+    expect(active1.state).toBe("running");
+    expect(active2.state).toBe("running");
+
+    // 1) /_admin/api/status & /_admin/api/jobs expose activeCount, totalCount, and jobs
+    const statusRes = await fetch(`${base}/_admin/api/status`, {
+      headers: { Authorization: `Bearer ${master}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      jobRunner: { enabled: boolean; activeCount: number; totalCount: number; jobs: Array<{ jobId: string }> };
+    };
+    expect(statusJson.jobRunner.enabled).toBe(true);
+    expect(statusJson.jobRunner.activeCount).toBe(2);
+    expect(statusJson.jobRunner.totalCount).toBe(3);
+
+    const runningApiRes = await fetch(`${base}/_admin/api/jobs?state=running`, {
+      headers: { Authorization: `Bearer ${master}` },
+    });
+    expect(runningApiRes.status).toBe(200);
+    const runningApiJson = (await runningApiRes.json()) as { jobs: Array<{ jobId: string }> };
+    expect(runningApiJson.jobs.map((j) => j.jobId).sort()).toEqual([active1.jobId, active2.jobId].sort());
+
+    // 2) /_admin HTML dashboard displays active jobs with stop buttons and historical jobs
+    const htmlRes = await fetch(`${base}/_admin`, {
+      headers: { Authorization: `Bearer ${master}` },
+    });
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain("ジョブ管理（JobRunner）");
+    expect(html).toContain(active1.jobId);
+    expect(html).toContain(active2.jobId);
+    expect(html).toContain(doneJob.jobId);
+    expect(html).toContain("/_admin/jobs/cancel");
+
+    // 3) Cancel single active job via /_admin/api/jobs/cancel (preserves record in history as cancelled)
+    const cancelOneRes = await fetch(`${base}/_admin/api/jobs/cancel`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "cancel", jobId: active1.jobId }),
+    });
+    expect(cancelOneRes.status).toBe(200);
+    const cancelOneJson = (await cancelOneRes.json()) as { ok: boolean; cancelled: boolean; state: string };
+    expect(cancelOneJson).toMatchObject({ ok: true, cancelled: true, state: "cancelled" });
+    expect(deletedExternalIds).toEqual([active1.externalId!]);
+    expect(runner.getJob(active1.jobId)?.state).toBe("cancelled");
+
+    // 4) Engage KillSwitch via /_admin/api/killswitch -> auto-cancels remaining active2 exactly once
+    const ksEngRes = await fetch(`${base}/_admin/api/killswitch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "engage", reason: "emergency admin stop" }),
+    });
+    expect(ksEngRes.status).toBe(200);
+    const ksEngJson = (await ksEngRes.json()) as {
+      ok: boolean;
+      killSwitch: { stopped: boolean };
+      cancelledJobs: number;
+      cancelledJobIds: string[];
+    };
+    expect(ksEngJson.killSwitch.stopped).toBe(true);
+    expect(ksEngJson.cancelledJobs).toBe(1);
+    expect(ksEngJson.cancelledJobIds).toEqual([active2.jobId]);
+    expect(deletedExternalIds).toEqual([active1.externalId!, active2.externalId!]);
+    expect(runner.getJob(active2.jobId)?.state).toBe("cancelled");
+    expect(runner.getJob(active2.jobId)?.error).toContain("KillSwitch");
+
+    // Reset KillSwitch
+    await fetch(`${base}/_admin/api/killswitch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "reset" }),
+    });
+
+    // 5) Direct killSwitch.engage() (e.g. failsafe corner) auto-cancels a running CLI process
+    const cliJob = await runner.submit({ backendId: "sleep_cli" });
+    expect(cliJob.state).toBe("running");
+    await app.killSwitch.engageAndWait("failsafe corner triggered");
+    expect(runner.getJob(cliJob.jobId)?.state).toBe("cancelled");
+    expect(runner.getJob(cliJob.jobId)?.error).toContain("failsafe corner");
+    app.killSwitch.reset();
+
+    // 6) Creating STOP file while waitAndFetch() is polling auto-cancels the active job
+    const stopFileJob = await runner.submit({ backendId: "http_worker" });
+    expect(stopFileJob.state).toBe("running");
+    const waitPromise = runner.waitAndFetch(stopFileJob.jobId, 5000, 250);
+    await new Promise((r) => setTimeout(r, 150));
+    fs.writeFileSync(path.join(confDir, "STOP"), "manual stop", "utf8");
+    const stoppedRec = await waitPromise;
+    expect(stoppedRec.state).toBe("cancelled");
+    expect(stoppedRec.error).toContain("stop file present");
+    expect(deletedExternalIds).toContain(stopFileJob.externalId!);
+    app.killSwitch.reset();
+
+    // 7) Clear finished job history via /_admin/jobs/cancel HTML form
+    const clearFormRes = await fetch(`${base}/_admin/jobs/cancel`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "action=clear_finished",
+    });
+    expect(clearFormRes.status).toBe(200);
+    const clearHtml = await clearFormRes.text();
+    expect(clearHtml).toContain("完了済みジョブ履歴 5 件を整理しました。");
+    expect(runner.listJobs().totalCount).toBe(0);
   });
 });

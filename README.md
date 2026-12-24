@@ -222,7 +222,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `job_workflows` | `mcp:read` | 許可済み `workflowDirs` 配下のワークフロー JSON 一覧と形式判定（`comfy_api` / `comfy_ui` / `json` / `invalid`）を取得（`apiOnly=true` で実行可能 API 形式のみ抽出） |
 | `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `inputImage` / `inputImages` / `paramsJson` / `args` / `outputDir`） |
 | `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機（既定 `timeoutMs=45000` ms）し、許可拡張子・サイズ上限内の成果物を保存・返却。未完了時は `running` を返すため再呼び出しで分割ポーリング可能 |
-| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断含む）および完了済みジョブレコードの整理 |
+| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel` 含む）および完了済みジョブレコードの整理 |
 
 ## 提供ツール（ポリシー・機能照会）
 
@@ -245,7 +245,8 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 3. **`COMPUTER_USE_READ_ONLY=true` で起動**（画面確認のみ許可）
 4. **ローカル限定管理 UI（`/_admin`）**
    - ローカルの待ち受けポート上の `/_admin`（ループバック `127.0.0.1` / `::1` かつプロキシ転送ヘッダー無しの場合のみ許可、Tailscale Funnel からは常に `403`）。
-   - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
+   - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**JobRunner の実行中ジョブ一覧・ジョブ履歴の閲覧・個別停止 / 全停止 / 完了済み履歴の整理**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
+   - **KillSwitch と JobRunner の連動**: `/_admin` からの緊急停止、マウス左上フェイルセーフ、`STOP` ファイル作成のいずれかで KillSwitch が発動すると、実行中・待機中のジョブ（CLI 子プロセスツリー・ComfyUI キュー / `/interrupt`・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel`）を自動キャンセルし、履歴へ `cancelled` として記録します。
 
 ### ウィンドウ保護・許可リスト起動・ツール制御の環境変数
 
@@ -287,6 +288,9 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `JOB_BACKEND_<ID>_WORKFLOW_DIRS` | `""` | `workflowPath` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
 | `JOB_BACKEND_<ID>_OUTPUT_ROOTS` | `<MCP_PROXY_CONF>/jobs` | `outputDir` に指定を許可するルートディレクトリ一覧（カンマ区切り） |
 | `JOB_BACKEND_<ID>_INPUT_ROOTS` | `""` | ComfyUI `inputImage` / `inputImages` でアップロードを許可する追加ローカル入力ルート一覧（カンマ区切り。未指定でも該当バックエンドの `OUTPUT_ROOTS` 配下は自動許可） |
+| `JOB_BACKEND_<ID>_AUTH_HEADER` | `Authorization` | `http` バックエンドへ送る認証ヘッダー名（`Authorization` の場合はトークンにスペースが無ければ自動で `Bearer <token>` 付与、`X-API-Key` 等はトークンをそのまま送信） |
+| `JOB_BACKEND_<ID>_AUTH_TOKEN` | `""` | `http` バックエンド認証用トークン / API キー（同一オリジンのみに付与し、クロスオリジンリダイレクト時は自動除去、`job_policy` には非公開） |
+| `JOB_BACKEND_<ID>_AUTH_TOKEN_FILE` | `""` | `AUTH_TOKEN` 未指定時にトークンを読み込むローカルファイルパス（シークレットを環境変数に直書きしたくない場合に使用） |
 | `JOB_BACKEND_<ID>_TIMEOUT_MS` | `180000` | ジョブ実行タイムアウト（ミリ秒、最小 `1000`） |
 
 設定例（PowerShell、`JOB_BACKENDS` を設定すれば `ENABLE_JOB_RUNNER` 未指定でも自動有効になります）:

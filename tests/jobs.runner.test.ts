@@ -1643,4 +1643,255 @@ describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
     expect(submittedPrompts[1]["14"].inputs?.image).toBe("remote_pc_mcp/ref_style.webp");
     expect(submittedPrompts[1]["15"].inputs?.image).toBe("manual_override.png");
   });
+
+  it("supports HTTP auth headers (Bearer & custom), baseUrl path prefixes, multi-artifacts, cancel (DELETE + POST fallback), redirect SSRF guards, and terminal poll errors", async () => {
+    const dir = makeTempDir("rpc_jobs_http_adv_");
+    const outRoot = path.join(dir, "out");
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const SECRET_BEARER = "super-secret-worker-token-123";
+    const SECRET_API_KEY = "custom-api-key-999";
+
+    const receivedDeletes: string[] = [];
+    const receivedPostCancels: string[] = [];
+    let pollHits = 0;
+
+    // Secondary allowed server (different origin/port) to verify cross-origin redirect strips auth header
+    let secondaryAuthSeen: string | undefined;
+    const secondary = await startMockHttpServer((req, res) => {
+      secondaryAuthSeen = req.headers.authorization;
+      if (req.url === "/public/extra.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ fromSecondary: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    let workerBase = "";
+    const worker = await startMockHttpServer((req, res, body) => {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${SECRET_BEARER}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+
+      if (req.url === "/api/v1/health" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs" && req.method === "POST") {
+        const parsed = JSON.parse(body || "{}") as { params?: { scenario?: string } };
+        const scenario = parsed.params?.scenario ?? "multi";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (scenario === "multi") {
+          res.end(JSON.stringify({ jobId: "job_multi_1", status: "running" }));
+          return;
+        }
+        if (scenario === "cancel_delete") {
+          res.end(JSON.stringify({ jobId: "job_del_1", status: "running" }));
+          return;
+        }
+        if (scenario === "cancel_post") {
+          res.end(JSON.stringify({ jobId: "job_post_1", status: "running" }));
+          return;
+        }
+        if (scenario === "redirect_ssrf") {
+          res.end(
+            JSON.stringify({
+              jobId: "job_redir_bad",
+              status: "succeeded",
+              artifactUrl: `${workerBase}/redirect-bad`,
+              artifactName: "leak.json",
+            }),
+          );
+          return;
+        }
+        if (scenario === "poll_404") {
+          res.end(JSON.stringify({ jobId: "job_missing", status: "running" }));
+          return;
+        }
+        res.end(JSON.stringify({ jobId: "job_other", status: "running" }));
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs/job_multi_1" && req.method === "GET") {
+        pollHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (pollHits === 1) {
+          res.end(JSON.stringify({ jobId: "job_multi_1", status: "running", progress: 45 }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            jobId: "job_multi_1",
+            status: "succeeded",
+            progress: 100,
+            artifacts: [
+              // Relative URL resolved against baseUrl + cross-origin redirect without leaking auth + disallowed ext
+              { url: "artifacts/result.json", name: "result.json" },
+              { url: `${workerBase}/redirect-secondary`, name: "extra.json" },
+              { url: "artifacts/ignored.exe", name: "ignored.exe" },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.url === "/api/v1/artifacts/result.json" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, prefixed: true }));
+        return;
+      }
+
+      if (req.url === "/api/v1/redirect-secondary" && req.method === "GET") {
+        res.writeHead(302, { Location: `${secondary.baseUrl}/public/extra.json` });
+        res.end();
+        return;
+      }
+
+      if (req.url === "/api/v1/redirect-bad" && req.method === "GET") {
+        res.writeHead(302, { Location: buildUrl("http", METADATA_IP, undefined, "/latest/meta-data/") });
+        res.end();
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs/job_missing" && req.method === "GET") {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("job expired");
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs/job_del_1" && req.method === "DELETE") {
+        receivedDeletes.push("job_del_1");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cancelled: true }));
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs/job_post_1" && req.method === "DELETE") {
+        res.writeHead(405, { "Content-Type": "text/plain" });
+        res.end("Method Not Allowed");
+        return;
+      }
+
+      if (req.url === "/api/v1/jobs/job_post_1/cancel" && req.method === "POST") {
+        receivedPostCancels.push("job_post_1");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cancelled: true }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    workerBase = `${worker.baseUrl}/api/v1`;
+
+    // Custom header backend (X-API-Key)
+    const customWorker = await startMockHttpServer((req, res) => {
+      if (req.headers["x-api-key"] !== SECRET_API_KEY) {
+        res.writeHead(401);
+        res.end("missing key");
+        return;
+      }
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const authBackend = makeBackend({
+      id: "http_auth",
+      kind: "http",
+      baseUrl: workerBase,
+      authToken: SECRET_BEARER,
+      outputRoots: [outRoot],
+    });
+    const wrongAuthBackend = makeBackend({
+      id: "http_wrong_auth",
+      kind: "http",
+      baseUrl: workerBase,
+      authToken: "wrong-token",
+      outputRoots: [outRoot],
+    });
+    const customHeaderBackend = makeBackend({
+      id: "http_apikey",
+      kind: "http",
+      baseUrl: customWorker.baseUrl,
+      authHeader: "X-API-Key",
+      authToken: SECRET_API_KEY,
+      outputRoots: [outRoot],
+    });
+
+    const runner = new JobRunner(
+      makeConfig(dir, [authBackend, wrongAuthBackend, customHeaderBackend], { maxConcurrentJobs: 6 }),
+      new KillSwitch(dir),
+      new AuditLogger(dir, true, false),
+    );
+
+    // 1) Policies report authConfigured without leaking secrets
+    const policies = runner.listPolicies();
+    expect(policies.find((p) => p.id === "http_auth")?.authConfigured).toBe(true);
+    expect(JSON.stringify(policies)).not.toContain(SECRET_BEARER);
+    expect(JSON.stringify(policies)).not.toContain(SECRET_API_KEY);
+
+    // 2) Health checks verify Bearer auth, wrong-token 401, and custom X-API-Key
+    const statuses = await runner.checkAllStatuses();
+    const statusMap = new Map(statuses.map((s) => [s.id, s]));
+    expect(statusMap.get("http_auth")?.reachable).toBe(true);
+    expect(statusMap.get("http_wrong_auth")?.reachable).toBe(false);
+    expect(statusMap.get("http_wrong_auth")?.error).toBe("HTTP 401");
+    expect(statusMap.get("http_apikey")?.reachable).toBe(true);
+
+    // 3) Prefixed baseUrl + multi-poll + multi-artifacts (relative URL + cross-origin redirect without auth leak)
+    const multiRec = await runner.submit({
+      backendId: "http_auth",
+      paramsJson: JSON.stringify({ scenario: "multi" }),
+    });
+    const multiDone = await runner.waitAndFetch(multiRec.jobId, 5000, 250);
+    expect(multiDone.state).toBe("succeeded");
+    expect(multiDone.artifacts.map((a) => a.name).sort()).toEqual(["extra.json", "result.json"]);
+    expect(secondaryAuthSeen).toBeUndefined();
+
+    // 4) Redirect to metadata IP is blocked
+    const redirRec = await runner.submit({
+      backendId: "http_auth",
+      paramsJson: JSON.stringify({ scenario: "redirect_ssrf" }),
+    });
+    expect(redirRec.state).toBe("failed");
+    expect(redirRec.error).toContain("Disallowed URL host");
+
+    // 5) Terminal 404 during poll fails immediately without hanging
+    const missingRec = await runner.submit({
+      backendId: "http_auth",
+      paramsJson: JSON.stringify({ scenario: "poll_404" }),
+    });
+    const missingDone = await runner.waitAndFetch(missingRec.jobId, 5000, 250);
+    expect(missingDone.state).toBe("failed");
+    expect(missingDone.error).toContain("HTTP 404");
+
+    // 6) Cancel via DELETE /jobs/:id and POST /jobs/:id/cancel fallback (405)
+    const delRec = await runner.submit({
+      backendId: "http_auth",
+      paramsJson: JSON.stringify({ scenario: "cancel_delete" }),
+    });
+    await runner.cleanup(delRec.jobId, true);
+    expect(receivedDeletes).toEqual(["job_del_1"]);
+
+    const postCancelRec = await runner.submit({
+      backendId: "http_auth",
+      paramsJson: JSON.stringify({ scenario: "cancel_post" }),
+    });
+    const bulkClean = await runner.cleanup(undefined, true);
+    expect(bulkClean.cancelled).toBe(1);
+    expect(receivedPostCancels).toEqual(["job_post_1"]);
+    expect(runner.getJob(postCancelRec.jobId)).toBeUndefined();
+  });
 });

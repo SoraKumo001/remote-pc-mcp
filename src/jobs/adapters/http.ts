@@ -3,6 +3,13 @@ import path from "node:path";
 import type { JobBackendConfig } from "../../config.js";
 import type { JobAdapter, JobArtifact, JobArtifactPolicy, JobRecord, JobSubmitInput } from "../types.js";
 
+interface HttpJobArtifactRef {
+  url?: string;
+  artifactUrl?: string;
+  name?: string;
+  artifactName?: string;
+}
+
 interface HttpJobResponse {
   jobId?: string;
   id?: string;
@@ -13,7 +20,12 @@ interface HttpJobResponse {
   error?: string;
   artifactUrl?: string;
   artifactName?: string;
+  artifacts?: HttpJobArtifactRef[];
 }
+
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const TERMINAL_POLL_STATUSES = new Set([401, 403, 404, 410]);
 
 function guessMime(ext: string): string {
   switch (ext.toLowerCase()) {
@@ -27,12 +39,43 @@ function guessMime(ext: string): string {
   }
 }
 
+function buildAuthHeaderValue(headerName: string, token: string): string {
+  if (headerName.toLowerCase() === "authorization" && !/\s/.test(token)) {
+    return `Bearer ${token}`;
+  }
+  return token;
+}
+
+function extractArtifactRefs(data: HttpJobResponse): Array<{ url: string; name?: string }> {
+  const refs: Array<{ url: string; name?: string }> = [];
+  const seen = new Set<string>();
+
+  const pushRef = (url?: string, name?: string) => {
+    if (!url || typeof url !== "string") return;
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    const key = `${trimmed}::${name ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push({ url: trimmed, name });
+  };
+
+  pushRef(data.artifactUrl, data.artifactName);
+  if (Array.isArray(data.artifacts)) {
+    for (const item of data.artifacts) {
+      if (!item || typeof item !== "object") continue;
+      pushRef(item.url ?? item.artifactUrl, item.name ?? item.artifactName);
+    }
+  }
+  return refs;
+}
+
 export class HttpJobAdapter implements JobAdapter {
   readonly kind = "http" as const;
   private readonly completed = new Map<string, { failed: boolean; error?: string; artifacts: JobArtifact[] }>();
 
-  private parseAllowedUrl(backend: JobBackendConfig, rawUrl: string): URL {
-    const parsed = new URL(rawUrl);
+  private parseAllowedUrl(backend: JobBackendConfig, rawUrl: string, baseForRelative?: URL): URL {
+    const parsed = baseForRelative ? new URL(rawUrl, baseForRelative) : new URL(rawUrl);
     const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
     if (!backend.allowedSchemes.has(scheme)) {
       throw new Error(`Disallowed URL scheme '${scheme}' for backend '${backend.id}'.`);
@@ -44,8 +87,72 @@ export class HttpJobAdapter implements JobAdapter {
     return parsed;
   }
 
+  private buildEndpointUrl(backend: JobBackendConfig, baseUrl: URL, relativePath: string): URL {
+    const normalizedBase = new URL(baseUrl.toString().replace(/\/+$/, "") + "/");
+    const cleanRel = relativePath.replace(/^\/+/, "");
+    return this.parseAllowedUrl(backend, cleanRel, normalizedBase);
+  }
+
+  private buildRequestHeaders(
+    backend: JobBackendConfig,
+    targetUrl: URL,
+    baseUrl: URL,
+    extraHeaders?: Record<string, string>,
+  ): Record<string, string> {
+    const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+    if (backend.authToken && targetUrl.origin === baseUrl.origin) {
+      const headerName = backend.authHeader?.trim() || "Authorization";
+      headers[headerName] = buildAuthHeaderValue(headerName, backend.authToken);
+    }
+    return headers;
+  }
+
+  private async safeFetch(
+    backend: JobBackendConfig,
+    targetUrl: URL,
+    baseUrl: URL,
+    init: { method?: string; headers?: Record<string, string>; body?: string; signal: AbortSignal },
+  ): Promise<Response> {
+    let currentUrl = this.parseAllowedUrl(backend, targetUrl.toString());
+    let method = (init.method ?? "GET").toUpperCase();
+    let body = init.body;
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const headers = this.buildRequestHeaders(backend, currentUrl, baseUrl, init.headers);
+      const res = await fetch(currentUrl, {
+        method,
+        headers,
+        body,
+        signal: init.signal,
+        redirect: "manual",
+      });
+
+      if (!REDIRECT_STATUSES.has(res.status)) {
+        return res;
+      }
+
+      const location = res.headers.get("location");
+      if (!location) {
+        return res;
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new Error(`Too many redirects (${MAX_REDIRECTS}) for backend '${backend.id}'.`);
+      }
+
+      // Re-validate redirect target against scheme/host allowlist and metadata IP block
+      currentUrl = this.parseAllowedUrl(backend, location, currentUrl);
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+        method = "GET";
+        body = undefined;
+      }
+    }
+
+    throw new Error(`Redirect handling failed for backend '${backend.id}'.`);
+  }
+
   private async fetchSafeArtifact(
     backend: JobBackendConfig,
+    baseUrl: URL,
     artifactUrl: string,
     artifactName: string | undefined,
     outputDir: string,
@@ -53,7 +160,8 @@ export class HttpJobAdapter implements JobAdapter {
     policy: JobArtifactPolicy | undefined,
     signal: AbortSignal,
   ): Promise<JobArtifact | undefined> {
-    const artUrl = this.parseAllowedUrl(backend, artifactUrl);
+    const normalizedBase = new URL(baseUrl.toString().replace(/\/+$/, "") + "/");
+    const artUrl = this.parseAllowedUrl(backend, artifactUrl, normalizedBase);
     const rawName = path.basename(artifactName || artUrl.pathname || `${externalId}.bin`);
     const safeName = rawName || `${externalId}.bin`;
     const ext = path.extname(safeName).toLowerCase();
@@ -62,7 +170,7 @@ export class HttpJobAdapter implements JobAdapter {
       return undefined;
     }
 
-    const artRes = await fetch(artUrl, { signal });
+    const artRes = await this.safeFetch(backend, artUrl, baseUrl, { signal });
     if (!artRes.ok) return undefined;
 
     if (policy) {
@@ -91,14 +199,43 @@ export class HttpJobAdapter implements JobAdapter {
     };
   }
 
+  private async collectArtifactsFromResponse(
+    backend: JobBackendConfig,
+    baseUrl: URL,
+    data: HttpJobResponse,
+    outputDir: string,
+    externalId: string,
+    policy: JobArtifactPolicy | undefined,
+    signal: AbortSignal,
+  ): Promise<JobArtifact[]> {
+    const refs = extractArtifactRefs(data);
+    const artifacts: JobArtifact[] = [];
+    for (const ref of refs) {
+      const artifact = await this.fetchSafeArtifact(
+        backend,
+        baseUrl,
+        ref.url,
+        ref.name,
+        outputDir,
+        externalId,
+        policy,
+        signal,
+      );
+      if (artifact) {
+        artifacts.push(artifact);
+      }
+    }
+    return artifacts;
+  }
+
   async checkStatus(backend: JobBackendConfig, signal: AbortSignal) {
     if (!backend.baseUrl) {
       return { reachable: false, error: "Missing baseUrl" };
     }
     try {
-      const url = this.parseAllowedUrl(backend, backend.baseUrl);
-      const healthUrl = new URL("/health", url.toString().replace(/\/+$/, "") + "/");
-      const res = await fetch(healthUrl, { signal });
+      const baseUrl = this.parseAllowedUrl(backend, backend.baseUrl);
+      const healthUrl = this.buildEndpointUrl(backend, baseUrl, "health");
+      const res = await this.safeFetch(backend, healthUrl, baseUrl, { signal });
       return { reachable: res.ok, error: res.ok ? undefined : `HTTP ${res.status}` };
     } catch (err) {
       return { reachable: false, error: err instanceof Error ? err.message : String(err) };
@@ -115,14 +252,14 @@ export class HttpJobAdapter implements JobAdapter {
   ) {
     if (!backend.baseUrl) throw new Error("HTTP backend missing baseUrl");
     const baseUrl = this.parseAllowedUrl(backend, backend.baseUrl);
-    const submitUrl = new URL("/jobs", baseUrl.toString().replace(/\/+$/, "") + "/");
+    const submitUrl = this.buildEndpointUrl(backend, baseUrl, "jobs");
 
     let extraParams: Record<string, unknown> = {};
     if (input.paramsJson) {
       extraParams = JSON.parse(input.paramsJson) as Record<string, unknown>;
     }
 
-    const res = await fetch(submitUrl, {
+    const res = await this.safeFetch(backend, submitUrl, baseUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -141,30 +278,31 @@ export class HttpJobAdapter implements JobAdapter {
 
     const data = (await res.json()) as HttpJobResponse;
     const externalId = data.jobId ?? data.id ?? `http_${Date.now()}`;
-    const artifacts: JobArtifact[] = [];
-
-    if (data.artifactUrl) {
-      const artifact = await this.fetchSafeArtifact(
-        backend,
-        data.artifactUrl,
-        data.artifactName,
-        resolvedOutputDir,
-        externalId,
-        artifactPolicy,
-        signal,
-      );
-      if (artifact) {
-        artifacts.push(artifact);
-      }
-    }
+    const artifacts = await this.collectArtifactsFromResponse(
+      backend,
+      baseUrl,
+      data,
+      resolvedOutputDir,
+      externalId,
+      artifactPolicy,
+      signal,
+    );
 
     const statusLower = data.status?.toLowerCase() ?? "";
-    const isDone = Boolean(data.done) || statusLower === "succeeded" || statusLower === "failed" || artifacts.length > 0;
-    const failed = Boolean(data.failed) || statusLower === "failed";
+    const isCancelled = statusLower === "cancelled" || statusLower === "canceled";
+    const isDone =
+      Boolean(data.done) ||
+      statusLower === "succeeded" ||
+      statusLower === "failed" ||
+      isCancelled ||
+      artifacts.length > 0;
+    const failed = Boolean(data.failed) || statusLower === "failed" || isCancelled;
+    const errorMsg = data.error ?? (isCancelled ? "Remote HTTP job was cancelled" : undefined);
+
     if (isDone) {
       this.completed.set(externalId, {
         failed,
-        error: data.error,
+        error: errorMsg,
         artifacts,
       });
       if (this.completed.size > 200) {
@@ -177,7 +315,7 @@ export class HttpJobAdapter implements JobAdapter {
       externalId,
       done: isDone,
       failed: isDone ? failed : undefined,
-      error: isDone ? data.error : undefined,
+      error: isDone ? errorMsg : undefined,
       artifacts: isDone ? artifacts : undefined,
     };
   }
@@ -208,41 +346,85 @@ export class HttpJobAdapter implements JobAdapter {
     }
 
     const baseUrl = this.parseAllowedUrl(backend, backend.baseUrl);
-    const pollUrl = new URL(
-      `/jobs/${encodeURIComponent(record.externalId)}`,
-      baseUrl.toString().replace(/\/+$/, "") + "/",
+    const pollUrl = this.buildEndpointUrl(
+      backend,
+      baseUrl,
+      `jobs/${encodeURIComponent(record.externalId)}`,
     );
-    const res = await fetch(pollUrl, { signal });
+    const res = await this.safeFetch(backend, pollUrl, baseUrl, { signal });
     if (!res.ok) {
+      if (TERMINAL_POLL_STATUSES.has(res.status)) {
+        const text = await res.text().catch(() => "");
+        return {
+          done: true,
+          failed: true,
+          error: `HTTP job poll failed: HTTP ${res.status}${text ? ` ${text.slice(0, 160)}` : ""}`,
+          progress: 100,
+          artifacts: [],
+        };
+      }
       return { done: false, progress: 20, artifacts: [] };
     }
 
     const data = (await res.json()) as HttpJobResponse;
-    const artifacts: JobArtifact[] = [];
-    if (data.artifactUrl) {
-      const artifact = await this.fetchSafeArtifact(
-        backend,
-        data.artifactUrl,
-        data.artifactName,
-        record.outputDir,
-        record.externalId,
-        { allowedExts, maxArtifactBytes },
-        signal,
-      );
-      if (artifact) {
-        artifacts.push(artifact);
-      }
-    }
+    const artifacts = await this.collectArtifactsFromResponse(
+      backend,
+      baseUrl,
+      data,
+      record.outputDir,
+      record.externalId,
+      { allowedExts, maxArtifactBytes },
+      signal,
+    );
 
     const statusLower = data.status?.toLowerCase() ?? "";
-    const done = Boolean(data.done) || statusLower === "succeeded" || statusLower === "failed";
-    const failed = Boolean(data.failed) || statusLower === "failed";
+    const isCancelled = statusLower === "cancelled" || statusLower === "canceled";
+    const done = Boolean(data.done) || statusLower === "succeeded" || statusLower === "failed" || isCancelled;
+    const failed = Boolean(data.failed) || statusLower === "failed" || isCancelled;
+    const errorMsg = data.error ?? (isCancelled ? "Remote HTTP job was cancelled" : undefined);
+
     return {
       done,
       failed,
-      error: data.error,
+      error: errorMsg,
       progress: data.progress ?? (done ? 100 : 50),
       artifacts,
     };
+  }
+
+  async cancel(backend: JobBackendConfig, record: JobRecord): Promise<void> {
+    if (record.externalId) {
+      this.completed.delete(record.externalId);
+    }
+    if (!backend.baseUrl || !record.externalId) return;
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 5000);
+    try {
+      const baseUrl = this.parseAllowedUrl(backend, backend.baseUrl);
+      const deleteUrl = this.buildEndpointUrl(
+        backend,
+        baseUrl,
+        `jobs/${encodeURIComponent(record.externalId)}`,
+      );
+      const delRes = await this.safeFetch(backend, deleteUrl, baseUrl, {
+        method: "DELETE",
+        signal: ac.signal,
+      }).catch(() => undefined);
+
+      if (!delRes || delRes.status === 404 || delRes.status === 405 || delRes.status === 501) {
+        const cancelUrl = this.buildEndpointUrl(
+          backend,
+          baseUrl,
+          `jobs/${encodeURIComponent(record.externalId)}/cancel`,
+        );
+        await this.safeFetch(backend, cancelUrl, baseUrl, {
+          method: "POST",
+          signal: ac.signal,
+        }).catch(() => {});
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

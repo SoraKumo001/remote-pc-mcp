@@ -10,6 +10,8 @@ import {
 import { BodyReadError, readRequestBody, sendJson } from "../auth/routes.js";
 import { readSecretFile } from "../auth/secrets.js";
 import type { OAuthStore } from "../auth/store.js";
+import type { JobRunner } from "../jobs/runner.js";
+import type { JobState } from "../jobs/types.js";
 import type { AuditLogger } from "../safety/audit.js";
 import type { KillSwitch } from "../safety/killSwitch.js";
 
@@ -18,7 +20,10 @@ export interface AdminServiceOptions {
   store: OAuthStore;
   killSwitch: KillSwitch;
   audit: AuditLogger;
+  jobRunner?: JobRunner | null;
 }
+
+const VALID_JOB_STATES = new Set<JobState>(["queued", "running", "succeeded", "failed", "cancelled"]);
 
 const ADMIN_COOKIE_NAME = "mcp_local_admin";
 const LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -77,12 +82,14 @@ export class LocalAdminService {
   private readonly store: OAuthStore;
   private readonly killSwitch: KillSwitch;
   private readonly audit: AuditLogger;
+  private readonly jobRunner: JobRunner | null;
 
   constructor(opts: AdminServiceOptions) {
     this.config = opts.config;
     this.store = opts.store;
     this.killSwitch = opts.killSwitch;
     this.audit = opts.audit;
+    this.jobRunner = opts.jobRunner ?? null;
   }
 
   private getSecrets() {
@@ -110,6 +117,30 @@ export class LocalAdminService {
       return true;
     }
     return false;
+  }
+
+  private buildJobsPayload(options?: { backendId?: string; state?: JobState; limit?: number }) {
+    if (!this.jobRunner) {
+      return {
+        enabled: false,
+        readOnly: this.config.jobRunner.jobsReadOnly,
+        maxConcurrentJobs: this.config.jobRunner.maxConcurrentJobs,
+        backends: [],
+        activeCount: 0,
+        totalCount: 0,
+        jobs: [],
+      };
+    }
+    const listed = this.jobRunner.listJobs(options);
+    return {
+      enabled: this.config.jobRunner.enableJobs,
+      readOnly: this.config.jobRunner.jobsReadOnly,
+      maxConcurrentJobs: this.config.jobRunner.maxConcurrentJobs,
+      backends: this.jobRunner.listPolicies(),
+      activeCount: listed.activeCount,
+      totalCount: listed.totalCount,
+      jobs: listed.jobs,
+    };
   }
 
   private buildStatusPayload() {
@@ -148,6 +179,7 @@ export class LocalAdminService {
       clients,
       accessTokens,
       refreshTokens,
+      jobRunner: this.buildJobsPayload({ limit: 50 }),
       recentAudit: this.audit.readRecent(50),
     };
   }
@@ -279,6 +311,80 @@ export class LocalAdminService {
             )
             .join("");
 
+    const jobStateBadge = (state: JobState): string => {
+      switch (state) {
+        case "running":
+        case "queued":
+          return `<span class="badge run">${escapeHtml(state)}</span>`;
+        case "succeeded":
+          return `<span class="badge ok">${escapeHtml(state)}</span>`;
+        case "failed":
+          return `<span class="badge err">${escapeHtml(state)}</span>`;
+        case "cancelled":
+          return `<span class="badge muted-b">${escapeHtml(state)}</span>`;
+      }
+    };
+
+    const jr = status.jobRunner;
+    const activeJobs = jr.jobs.filter((j) => j.state === "queued" || j.state === "running");
+    const historyJobs = jr.jobs.filter((j) => j.state !== "queued" && j.state !== "running").slice(0, 30);
+
+    const activeJobRows =
+      activeJobs.length === 0
+        ? `<tr><td colspan="5" class="muted">実行中のジョブはありません</td></tr>`
+        : activeJobs
+            .map(
+              (j) => `<tr>
+                <td><code>${escapeHtml(j.jobId)}</code></td>
+                <td><code>${escapeHtml(j.backendId)}</code> <span class="muted">(${escapeHtml(j.kind)})</span></td>
+                <td>${jobStateBadge(j.state)} ${typeof j.progress === "number" ? `<span class="muted">${j.progress}%</span>` : ""}</td>
+                <td><code>${escapeHtml(j.createdAt)}</code></td>
+                <td>
+                  <form method="post" action="/_admin/jobs/cancel" class="inline">
+                    <input type="hidden" name="action" value="cancel" />
+                    <input type="hidden" name="jobId" value="${escapeHtml(j.jobId)}" />
+                    <button type="submit" class="btn danger">停止</button>
+                  </form>
+                </td>
+              </tr>`,
+            )
+            .join("");
+
+    const historyJobRows =
+      historyJobs.length === 0
+        ? `<tr><td colspan="5" class="muted">完了済みジョブ履歴はまだありません</td></tr>`
+        : historyJobs
+            .map((j) => {
+              const detailParts: string[] = [];
+              if (j.artifacts.length > 0) {
+                detailParts.push(
+                  `成果物 ${j.artifacts.length} 件: ${j.artifacts.map((a) => a.name).join(", ")}`,
+                );
+              }
+              if (j.error) {
+                detailParts.push(j.error);
+              }
+              const detailText = detailParts.length > 0 ? detailParts.join(" / ") : "-";
+              return `<tr>
+                <td><code>${escapeHtml(j.jobId)}</code></td>
+                <td><code>${escapeHtml(j.backendId)}</code> <span class="muted">(${escapeHtml(j.kind)})</span></td>
+                <td>${jobStateBadge(j.state)}</td>
+                <td>${escapeHtml(detailText)}</td>
+                <td><code>${escapeHtml(j.updatedAt)}</code></td>
+              </tr>`;
+            })
+            .join("");
+
+    const backendBadges =
+      jr.backends.length === 0
+        ? `<span class="muted">登録なし</span>`
+        : jr.backends
+            .map(
+              (b) =>
+                `<code>${escapeHtml(b.id)}</code> <span class="muted">(${escapeHtml(b.kind)}${b.readOnly ? ", ro" : ""}${!b.enabled ? ", off" : ""})</span>`,
+            )
+            .join(" / ");
+
     const auditRows =
       status.recentAudit.length === 0
         ? `<tr><td colspan="4" class="muted">監査ログはまだありません</td></tr>`
@@ -307,16 +413,21 @@ export class LocalAdminService {
   .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
   h1 { margin: 0; font-size: 1.35rem; }
   h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+  h3 { margin: 1rem 0 0.5rem; font-size: 0.92rem; color: #cbd5e1; }
   table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
   th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #334155; vertical-align: top; }
   code { background: #0f172a; padding: 0.1rem 0.3rem; border-radius: 4px; word-break: break-all; }
   .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
   .badge.ok { background: #064e3b; color: #6ee7b7; }
   .badge.err { background: #7f1d1d; color: #fca5a5; }
+  .badge.run { background: #1e3a8a; color: #93c5fd; }
+  .badge.muted-b { background: #334155; color: #cbd5e1; }
   .btn { padding: 0.45rem 0.85rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
   .btn.danger { background: #dc2626; }
   .btn.secondary { background: #475569; }
   .inline { display: inline; }
+  .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0; }
+  .meta { font-size: 0.85rem; color: #cbd5e1; margin: 0.4rem 0 0.75rem; }
   .muted { color: #94a3b8; }
   .notice { background: #1e3a8a; border: 1px solid #3b82f6; padding: 0.6rem 0.9rem; border-radius: 8px; margin-bottom: 1rem; }
 </style>
@@ -339,6 +450,42 @@ export class LocalAdminService {
       <input type="hidden" name="action" value="reset" />
       <button type="submit" class="btn">再開 (Reset)</button>
     </form>
+  </div>
+  <div class="card">
+    <h2>ジョブ管理（JobRunner）</h2>
+    <div class="meta">
+      状態: ${jr.enabled ? '<span class="badge ok">有効</span>' : '<span class="badge muted-b">無効</span>'}
+      ／ 実行中: <strong>${jr.activeCount}</strong> / ${jr.maxConcurrentJobs}
+      ／ 履歴合計: <strong>${jr.totalCount}</strong>
+      <br />
+      バックエンド: ${backendBadges}
+    </div>
+    ${
+      jr.enabled
+        ? `<div class="actions">
+      ${
+        activeJobs.length > 0
+          ? `<form method="post" action="/_admin/jobs/cancel" class="inline">
+        <input type="hidden" name="action" value="cancel_all" />
+        <button type="submit" class="btn danger">実行中を全停止 (${activeJobs.length})</button>
+      </form>`
+          : ""
+      }
+      ${
+        historyJobs.length > 0
+          ? `<form method="post" action="/_admin/jobs/cancel" class="inline">
+        <input type="hidden" name="action" value="clear_finished" />
+        <button type="submit" class="btn secondary">完了済み履歴を整理</button>
+      </form>`
+          : ""
+      }
+    </div>`
+        : ""
+    }
+    <h3>実行中ジョブ一覧</h3>
+    <table><thead><tr><th>Job ID</th><th>バックエンド</th><th>状態 / 進捗</th><th>開始時刻</th><th>操作</th></tr></thead><tbody>${activeJobRows}</tbody></table>
+    <h3>ジョブ履歴（最新30件）</h3>
+    <table><thead><tr><th>Job ID</th><th>バックエンド</th><th>状態</th><th>成果物 / 詳細</th><th>更新時刻</th></tr></thead><tbody>${historyJobRows}</tbody></table>
   </div>
   <div class="card">
     <h2>登録済みクライアント</h2>
@@ -424,6 +571,142 @@ export class LocalAdminService {
       return true;
     }
 
+    if (url.pathname === "/_admin/api/jobs" && method === "GET") {
+      const backendId = url.searchParams.get("backendId")?.trim() || undefined;
+      const stateRaw = url.searchParams.get("state")?.trim() as JobState | undefined;
+      const state = stateRaw && VALID_JOB_STATES.has(stateRaw) ? stateRaw : undefined;
+      const limitRaw = url.searchParams.get("limit");
+      const limitNum = limitRaw ? Number(limitRaw) : undefined;
+      const limit = limitNum && Number.isFinite(limitNum) ? limitNum : 50;
+      sendJson(res, 200, this.buildJobsPayload({ backendId, state, limit }));
+      return true;
+    }
+
+    if (
+      (url.pathname === "/_admin/api/jobs/cancel" || url.pathname === "/_admin/jobs/cancel") &&
+      method === "POST"
+    ) {
+      let raw: Buffer;
+      try {
+        raw = await readRequestBody(req, 64 * 1024);
+      } catch (err) {
+        if (err instanceof BodyReadError) sendJson(res, err.statusCode, { error: err.message });
+        else sendJson(res, 400, { error: "invalid_request" });
+        return true;
+      }
+      const isApi = url.pathname.startsWith("/_admin/api/");
+      let action = "";
+      let jobId = "";
+      let reason = "";
+      if (isApi) {
+        try {
+          const body = JSON.parse(raw.toString("utf8") || "{}") as Record<string, unknown>;
+          action = String(body.action ?? "").trim();
+          jobId = String(body.jobId ?? "").trim();
+          reason = String(body.reason ?? "").trim();
+        } catch {
+          sendJson(res, 400, { error: "invalid_json" });
+          return true;
+        }
+      } else {
+        const form = new URLSearchParams(raw.toString("utf8"));
+        action = (form.get("action") ?? "").trim();
+        jobId = (form.get("jobId") ?? "").trim();
+        reason = (form.get("reason") ?? "").trim();
+      }
+
+      if (!action && jobId) action = "cancel";
+
+      if (!this.jobRunner) {
+        if (isApi) {
+          sendJson(res, 400, { error: "job_runner_disabled" });
+        } else {
+          sendHtml(res, 200, this.renderDashboardPage("JobRunner は無効です。"));
+        }
+        return true;
+      }
+
+      if (action === "cancel") {
+        if (!jobId) {
+          sendJson(res, 400, { error: "missing_job_id", message: "jobId is required for action='cancel'" });
+          return true;
+        }
+        const cancelRes = await this.jobRunner.cancelJob(
+          jobId,
+          reason || "Cancelled via local admin",
+          "local-admin",
+          "admin",
+        );
+        this.audit.log({
+          tool: "_admin.job_cancel",
+          ok: cancelRes.found,
+          actor: "local-admin",
+          details: { jobId, ...cancelRes },
+        });
+        if (isApi) {
+          sendJson(res, cancelRes.found ? 200 : 404, { ok: cancelRes.found, jobId, ...cancelRes });
+        } else {
+          const msg = !cancelRes.found
+            ? `ジョブ ${jobId} が見つかりませんでした。`
+            : cancelRes.cancelled
+              ? `ジョブ ${jobId} を停止しました。`
+              : `ジョブ ${jobId} はすでに終了しています (${cancelRes.state ?? "unknown"})。`;
+          sendHtml(res, 200, this.renderDashboardPage(msg));
+        }
+        return true;
+      }
+
+      if (action === "cancel_all") {
+        const cancelAllRes = await this.jobRunner.cancelActiveJobs(
+          reason || "Cancelled all via local admin",
+          "local-admin",
+          "admin",
+        );
+        this.audit.log({
+          tool: "_admin.job_cancel_all",
+          ok: true,
+          actor: "local-admin",
+          details: { cancelled: cancelAllRes.cancelled, jobIds: cancelAllRes.jobIds },
+        });
+        if (isApi) {
+          sendJson(res, 200, { ok: true, ...cancelAllRes });
+        } else {
+          sendHtml(
+            res,
+            200,
+            this.renderDashboardPage(`実行中ジョブ ${cancelAllRes.cancelled} 件を停止しました。`),
+          );
+        }
+        return true;
+      }
+
+      if (action === "clear_finished") {
+        const clearRes = this.jobRunner.clearFinishedJobs("local-admin", "admin");
+        this.audit.log({
+          tool: "_admin.job_clear_finished",
+          ok: true,
+          actor: "local-admin",
+          details: clearRes,
+        });
+        if (isApi) {
+          sendJson(res, 200, { ok: true, ...clearRes });
+        } else {
+          sendHtml(
+            res,
+            200,
+            this.renderDashboardPage(`完了済みジョブ履歴 ${clearRes.removedFinished} 件を整理しました。`),
+          );
+        }
+        return true;
+      }
+
+      sendJson(res, 400, {
+        error: "invalid_action",
+        message: "Use 'cancel', 'cancel_all', or 'clear_finished'",
+      });
+      return true;
+    }
+
     if (
       (url.pathname === "/_admin/api/killswitch" || url.pathname === "/_admin/killswitch") &&
       method === "POST"
@@ -454,9 +737,26 @@ export class LocalAdminService {
         reason = form.get("reason") ?? "";
       }
 
+      let cancelledJobs = 0;
+      let cancelledJobIds: string[] = [];
       if (action === "engage") {
-        this.killSwitch.engage(reason || "engaged via local admin");
-        this.audit.log({ tool: "_admin.killswitch", ok: true, actor: "local-admin", details: { action: "engage" } });
+        const effectiveReason = reason || "engaged via local admin";
+        this.killSwitch.engage(effectiveReason);
+        if (this.jobRunner) {
+          const cancelRes = await this.jobRunner.cancelActiveJobs(
+            `Cancelled by KillSwitch: ${effectiveReason}`,
+            "local-admin",
+            "admin",
+          );
+          cancelledJobs = cancelRes.cancelled;
+          cancelledJobIds = cancelRes.jobIds;
+        }
+        this.audit.log({
+          tool: "_admin.killswitch",
+          ok: true,
+          actor: "local-admin",
+          details: { action: "engage", reason: effectiveReason, cancelledJobs },
+        });
       } else if (action === "reset") {
         this.killSwitch.reset();
         this.audit.log({ tool: "_admin.killswitch", ok: true, actor: "local-admin", details: { action: "reset" } });
@@ -466,13 +766,19 @@ export class LocalAdminService {
       }
 
       if (isApi) {
-        sendJson(res, 200, { ok: true, killSwitch: this.killSwitch.check() });
+        sendJson(res, 200, {
+          ok: true,
+          killSwitch: this.killSwitch.check(),
+          ...(action === "engage" ? { cancelledJobs, cancelledJobIds } : {}),
+        });
       } else {
-        sendHtml(
-          res,
-          200,
-          this.renderDashboardPage(action === "reset" ? "KillSwitch を解除しました。" : "KillSwitch を有効化しました。"),
-        );
+        const msg =
+          action === "reset"
+            ? "KillSwitch を解除しました。"
+            : cancelledJobs > 0
+              ? `KillSwitch を有効化し、実行中ジョブ ${cancelledJobs} 件をキャンセルしました。`
+              : "KillSwitch を有効化しました。";
+        sendHtml(res, 200, this.renderDashboardPage(msg));
       }
       return true;
     }

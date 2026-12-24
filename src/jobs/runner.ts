@@ -12,6 +12,7 @@ import type {
   JobAdapter,
   JobListOptions,
   JobRecord,
+  JobState,
   JobSubmitInput,
   WorkflowEntry,
   WorkflowFormat,
@@ -84,8 +85,11 @@ function validateUrlPolicy(backend: JobBackendConfig): URL {
 export class JobRunner {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly controllers = new Map<string, AbortController>();
+  private readonly cancellingJobs = new Map<string, Promise<boolean>>();
+  private activeCancelAllPromise?: Promise<{ cancelled: number; jobIds: string[] }>;
   private readonly adapters: Record<string, JobAdapter>;
   private readonly historyFile: string;
+  private unsubscribeKillSwitch?: () => void;
 
   constructor(
     private readonly config: AppConfig,
@@ -99,6 +103,14 @@ export class JobRunner {
     };
     this.historyFile = path.join(config.confDir, "jobs_history.json");
     this.loadPersistedHistory();
+    this.unsubscribeKillSwitch = this.killSwitch.onEngage((reason) => {
+      return this.cancelActiveJobs(`Cancelled by KillSwitch: ${reason}`, "killswitch", "killswitch").then(() => {});
+    });
+  }
+
+  dispose(): void {
+    this.unsubscribeKillSwitch?.();
+    this.unsubscribeKillSwitch = undefined;
   }
 
   private loadPersistedHistory(): void {
@@ -141,6 +153,7 @@ export class JobRunner {
       workflowDirsCount: b.workflowDirs.length,
       outputRootsCount: b.outputRoots.length,
       inputRootsCount: b.inputRoots?.length ?? 0,
+      authConfigured: Boolean(b.authToken),
     }));
   }
 
@@ -458,10 +471,15 @@ export class JobRunner {
       record.stdoutTail = res.stdoutTail;
       record.updatedAt = new Date().toISOString();
 
-      if (ac.signal.aborted) {
+      const ksDuringSubmit = this.killSwitch.check();
+      if (ac.signal.aborted || record.state === "cancelled" || ksDuringSubmit.stopped) {
         await adapter.cancel?.(backend, record).catch(() => {});
         record.state = "cancelled";
-        record.error = record.error ?? "Cancelled during submit";
+        record.error =
+          record.error ??
+          (ksDuringSubmit.stopped
+            ? `Cancelled by KillSwitch: ${ksDuringSubmit.reason}`
+            : "Cancelled during submit");
       } else if (res.done || (res.artifacts && res.artifacts.length > 0)) {
         record.artifacts = res.artifacts ?? [];
         record.state = res.failed ? "failed" : "succeeded";
@@ -480,8 +498,11 @@ export class JobRunner {
       });
       return record;
     } catch (err) {
-      record.state = ac.signal.aborted ? "cancelled" : "failed";
-      record.error = err instanceof Error ? err.message : String(err);
+      const wasCancelled = ac.signal.aborted || record.state === "cancelled";
+      record.state = wasCancelled ? "cancelled" : "failed";
+      record.error = wasCancelled
+        ? (record.error ?? (err instanceof Error ? err.message : String(err)))
+        : (err instanceof Error ? err.message : String(err));
       record.updatedAt = new Date().toISOString();
       this.persistHistory();
       this.audit.log({
@@ -522,6 +543,11 @@ export class JobRunner {
 
     while (Date.now() < deadline) {
       if (record.state !== "queued" && record.state !== "running") {
+        break;
+      }
+      const ksStatus = this.killSwitch.check();
+      if (ksStatus.stopped) {
+        await this.cancelActiveJobs(`Cancelled by KillSwitch: ${ksStatus.reason}`, "killswitch", "killswitch");
         break;
       }
       const ac = new AbortController();
@@ -641,6 +667,142 @@ export class JobRunner {
       details: { cancelled, removedFinished: finishedIds.length },
     });
     return { cancelled, removedFinished: finishedIds.length };
+  }
+
+  private async cancelSingleInternal(jobId: string, reason: string): Promise<boolean> {
+    const existing = this.cancellingJobs.get(jobId);
+    if (existing) return existing;
+
+    const work = (async (): Promise<boolean> => {
+      const ac = this.controllers.get(jobId);
+      const rec = this.jobs.get(jobId);
+      const isActive = Boolean(ac) || Boolean(rec && (rec.state === "queued" || rec.state === "running"));
+      if (!isActive) return false;
+
+      if (ac) {
+        ac.abort();
+        this.controllers.delete(jobId);
+      }
+      if (rec) {
+        if (rec.state === "queued" || rec.state === "running") {
+          rec.state = "cancelled";
+          rec.error = rec.error ?? reason;
+          rec.updatedAt = new Date().toISOString();
+        }
+        const backend = this.config.jobRunner.backends.get(rec.backendId);
+        if (backend) {
+          await this.adapters[rec.kind]?.cancel?.(backend, rec).catch(() => {});
+        }
+      }
+      return true;
+    })();
+
+    this.cancellingJobs.set(jobId, work);
+    try {
+      return await work;
+    } finally {
+      this.cancellingJobs.delete(jobId);
+    }
+  }
+
+  /**
+   * Cancel a single active job while preserving it in history as 'cancelled'.
+   * Intended for local admin / emergency controls (bypasses KillSwitch & read-only checks).
+   */
+  async cancelJob(
+    jobId: string,
+    reason = "Cancelled via local admin",
+    actor = "local-admin",
+    sessionId = "admin",
+  ): Promise<{ found: boolean; cancelled: boolean; state?: JobState }> {
+    const rec = this.jobs.get(jobId);
+    if (!rec) {
+      return { found: false, cancelled: false };
+    }
+    const cancelled = await this.cancelSingleInternal(jobId, reason);
+    if (cancelled) {
+      this.persistHistory();
+    }
+    this.audit.log({
+      tool: "job_cancel",
+      ok: true,
+      actor,
+      sessionId,
+      details: { jobId, cancelled, state: rec.state, reason },
+    });
+    return { found: true, cancelled, state: rec.state };
+  }
+
+  /**
+   * Cancel all currently queued/running jobs while preserving them in history as 'cancelled'.
+   * Deduplicated so simultaneous KillSwitch & admin triggers cancel each job only once.
+   */
+  async cancelActiveJobs(
+    reason = "Cancelled by KillSwitch",
+    actor = "system",
+    sessionId = "killswitch",
+  ): Promise<{ cancelled: number; jobIds: string[] }> {
+    if (this.activeCancelAllPromise) {
+      return this.activeCancelAllPromise;
+    }
+
+    const work = (async (): Promise<{ cancelled: number; jobIds: string[] }> => {
+      const activeIds = new Set<string>(this.controllers.keys());
+      for (const [id, rec] of this.jobs.entries()) {
+        if (rec.state === "queued" || rec.state === "running") {
+          activeIds.add(id);
+        }
+      }
+
+      const cancelledIds: string[] = [];
+      for (const id of activeIds) {
+        const didCancel = await this.cancelSingleInternal(id, reason);
+        if (didCancel) cancelledIds.push(id);
+      }
+
+      if (cancelledIds.length > 0) {
+        this.persistHistory();
+        this.audit.log({
+          tool: "job_cancel_all",
+          ok: true,
+          actor,
+          sessionId,
+          details: { cancelled: cancelledIds.length, jobIds: cancelledIds, reason },
+        });
+      }
+      return { cancelled: cancelledIds.length, jobIds: cancelledIds };
+    })();
+
+    this.activeCancelAllPromise = work;
+    try {
+      return await work;
+    } finally {
+      this.activeCancelAllPromise = undefined;
+    }
+  }
+
+  /**
+   * Remove finished (succeeded/failed/cancelled) records from history.
+   * Intended for local admin maintenance (bypasses KillSwitch & read-only checks).
+   */
+  clearFinishedJobs(actor = "local-admin", sessionId = "admin"): { removedFinished: number } {
+    const finishedIds = [...this.jobs.entries()]
+      .filter(([, r]) => r.state !== "queued" && r.state !== "running")
+      .map(([id]) => id);
+    for (const id of finishedIds) {
+      this.jobs.delete(id);
+    }
+    if (finishedIds.length > 0) {
+      this.persistHistory();
+    }
+    this.audit.log({
+      tool: "job_clear_finished",
+      ok: true,
+      actor,
+      sessionId,
+      details: { removedFinished: finishedIds.length },
+    });
+    return { removedFinished: finishedIds.length };
   }
 
   async forceCleanup(actor = "system", sessionId = "shutdown") {

@@ -36,6 +36,7 @@ export function buildServerPolicy(deps: BuildServerPolicyDeps) {
         workflowDirsCount: b.workflowDirs.length,
         outputRootsCount: b.outputRoots.length,
         inputRootsCount: b.inputRoots?.length ?? 0,
+        authConfigured: Boolean(b.authToken),
       }));
 
   return {

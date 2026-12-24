@@ -111,6 +111,7 @@ describe("src/mcp/policy.ts", () => {
         workflowDirsCount: 2,
         outputRootsCount: 1,
         inputRootsCount: 0,
+        authConfigured: false,
       },
     ]);
 
@@ -145,6 +146,7 @@ describe("src/mcp/policy.ts", () => {
         workflowDirsCount: 2,
         outputRootsCount: 1,
         inputRootsCount: 0,
+        authConfigured: false,
       },
     ]);
     // Secret file paths and binary paths must not be exposed
@@ -182,6 +184,7 @@ describe("src/mcp/policy.ts", () => {
         workflowDirsCount: 0,
         outputRootsCount: 1,
         inputRootsCount: 0,
+        authConfigured: false,
       },
     ]);
   });
