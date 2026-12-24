@@ -4,6 +4,46 @@ import path from "node:path";
 
 export type JobBackendKind = "comfyui" | "cli" | "http";
 
+export interface JobRetentionConfig {
+  artifactTtlHours: number;
+  cleanupIntervalMinutes: number;
+  cleanupOnStartup: boolean;
+  sweepOrphans: boolean;
+  orphanPrefix: string;
+  keepLatest: number;
+}
+
+export const DEFAULT_JOB_RETENTION: JobRetentionConfig = {
+  artifactTtlHours: 0,
+  cleanupIntervalMinutes: 60,
+  cleanupOnStartup: false,
+  sweepOrphans: false,
+  orphanPrefix: "job_",
+  keepLatest: 0,
+};
+
+export function resolveJobRetentionConfig(retention?: Partial<JobRetentionConfig>): JobRetentionConfig {
+  const rawPrefix = retention?.orphanPrefix?.trim();
+  return {
+    artifactTtlHours:
+      typeof retention?.artifactTtlHours === "number" && Number.isFinite(retention.artifactTtlHours)
+        ? Math.max(0, retention.artifactTtlHours)
+        : DEFAULT_JOB_RETENTION.artifactTtlHours,
+    cleanupIntervalMinutes:
+      typeof retention?.cleanupIntervalMinutes === "number" &&
+      Number.isFinite(retention.cleanupIntervalMinutes)
+        ? Math.max(5, Math.trunc(retention.cleanupIntervalMinutes))
+        : DEFAULT_JOB_RETENTION.cleanupIntervalMinutes,
+    cleanupOnStartup: retention?.cleanupOnStartup ?? DEFAULT_JOB_RETENTION.cleanupOnStartup,
+    sweepOrphans: retention?.sweepOrphans ?? DEFAULT_JOB_RETENTION.sweepOrphans,
+    orphanPrefix: rawPrefix || DEFAULT_JOB_RETENTION.orphanPrefix,
+    keepLatest:
+      typeof retention?.keepLatest === "number" && Number.isFinite(retention.keepLatest)
+        ? Math.max(0, Math.trunc(retention.keepLatest))
+        : DEFAULT_JOB_RETENTION.keepLatest,
+  };
+}
+
 export interface JobBackendConfig {
   id: string;
   kind: JobBackendKind;
@@ -20,6 +60,7 @@ export interface JobBackendConfig {
   authToken?: string;
   timeoutMs: number;
   readOnly: boolean;
+  artifactTtlHours?: number;
 }
 
 export interface JobRunnerConfig {
@@ -29,6 +70,7 @@ export interface JobRunnerConfig {
   maxArtifactBytes: number;
   allowedArtifactExts: Set<string>;
   auditPayload: boolean;
+  retention?: JobRetentionConfig;
   backends: Map<string, JobBackendConfig>;
 }
 
@@ -267,6 +309,14 @@ export function loadConfig(): AppConfig {
       }
     }
     const timeoutMs = Math.max(1000, envInt(`JOB_BACKEND_${envKey}_TIMEOUT_MS`, 180_000));
+    const backendTtlRaw = process.env[`JOB_BACKEND_${envKey}_ARTIFACT_TTL_HOURS`];
+    let artifactTtlHours: number | undefined;
+    if (backendTtlRaw !== undefined && backendTtlRaw.trim() !== "") {
+      const parsedTtl = Number.parseFloat(backendTtlRaw);
+      if (Number.isFinite(parsedTtl)) {
+        artifactTtlHours = Math.max(0, parsedTtl);
+      }
+    }
 
     jobBackends.set(id, {
       id,
@@ -284,6 +334,7 @@ export function loadConfig(): AppConfig {
       authToken,
       timeoutMs,
       readOnly,
+      ...(artifactTtlHours !== undefined ? { artifactTtlHours } : {}),
     });
   }
 
@@ -298,6 +349,15 @@ export function loadConfig(): AppConfig {
       .map((e) => (e.startsWith(".") ? e : `.${e}`)),
   );
 
+  const retention = resolveJobRetentionConfig({
+    artifactTtlHours: envFloat("JOB_RUNNER_ARTIFACT_TTL_HOURS", 0),
+    cleanupIntervalMinutes: envInt("JOB_RUNNER_CLEANUP_INTERVAL_MINUTES", 60),
+    cleanupOnStartup: envBool("JOB_RUNNER_CLEANUP_ON_STARTUP", false),
+    sweepOrphans: envBool("JOB_RUNNER_CLEANUP_SWEEP_ORPHANS", false),
+    orphanPrefix: process.env.JOB_RUNNER_CLEANUP_ORPHAN_PREFIX,
+    keepLatest: envInt("JOB_RUNNER_CLEANUP_KEEP_LATEST", 0),
+  });
+
   const jobRunner: JobRunnerConfig = {
     enableJobs: envBool("ENABLE_JOB_RUNNER", jobBackends.size > 0),
     jobsReadOnly: envBool("JOB_RUNNER_READ_ONLY", false),
@@ -305,6 +365,7 @@ export function loadConfig(): AppConfig {
     maxArtifactBytes: Math.max(1024, envInt("JOB_RUNNER_MAX_ARTIFACT_BYTES", 64 * 1024 * 1024)),
     allowedArtifactExts,
     auditPayload: envBool("JOB_RUNNER_AUDIT_PAYLOAD", false),
+    retention,
     backends: jobBackends,
   };
 

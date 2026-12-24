@@ -46,6 +46,7 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
         maxArtifactBytes: deps.config.jobRunner.maxArtifactBytes,
         allowedArtifactExts: [...deps.config.jobRunner.allowedArtifactExts],
         auditPayload: deps.config.jobRunner.auditPayload,
+        retention: deps.jobRunner.getRetentionStatus(),
         backends: deps.jobRunner.listPolicies(),
       });
     },
@@ -202,18 +203,31 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
 
   server.tool(
     "job_cleanup",
-    "Cancel running jobs and/or remove finished job records, optionally deleting removed jobs' artifact directories inside allowed outputRoots.",
+    "Cancel running jobs and/or remove finished job records, optionally deleting removed jobs' artifact directories inside allowed outputRoots (supports olderThanHours filtering and dryRun preview).",
     {
       jobId: z.string().optional().describe("Optional specific job ID to clean up."),
-      cancelRunning: z.boolean().default(true).describe("Abort active jobs before removal."),
+      cancelRunning: z.boolean().default(true).describe("Abort active jobs before removal (ignored when olderThanHours is set without jobId)."),
       deleteArtifacts: z
         .boolean()
         .default(false)
         .describe(
           "When true, recursively delete each removed job's outputDir if it is strictly inside the backend's allowed outputRoots and not shared with remaining tracked jobs (never deletes an outputRoot itself).",
         ),
+      olderThanHours: z
+        .number()
+        .min(0)
+        .optional()
+        .describe(
+          "Optional age filter in hours (when jobId is omitted): target only finished jobs updated at or before this many hours ago; running/queued jobs are untouched.",
+        ),
+      dryRun: z
+        .boolean()
+        .default(false)
+        .describe(
+          "When true, preview matching jobs and artifact directories without cancelling jobs or deleting any records/files.",
+        ),
     },
-    async ({ jobId, cancelRunning, deleteArtifacts }) => {
+    async ({ jobId, cancelRunning, deleteArtifacts, olderThanHours, dryRun }) => {
       if (!scopeSet.has("mcp:write")) {
         return errText("Insufficient scope: job_cleanup requires mcp:write");
       }
@@ -224,6 +238,7 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
           deps.actor,
           deps.sessionId,
           deleteArtifacts,
+          olderThanHours !== undefined || dryRun ? { olderThanHours, dryRun } : undefined,
         );
         return okText(res);
       } catch (err) {

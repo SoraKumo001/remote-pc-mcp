@@ -1,12 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { AppConfig } from "../config.js";
+import { resolveJobRetentionConfig, type AppConfig } from "../config.js";
 import type { ComputerDriver } from "../computer/driver.js";
 import type { JobRunner } from "../jobs/runner.js";
 import type { AuditLogger } from "../safety/audit.js";
 import type { KillSwitch } from "../safety/killSwitch.js";
 import type { DesktopCommanderBridge } from "./desktopBridge.js";
 
-export type JobRunnerPolicySource = Pick<JobRunner, "listPolicies">;
+export type JobRunnerPolicySource = Pick<JobRunner, "listPolicies"> &
+  Partial<Pick<JobRunner, "getRetentionStatus">>;
 
 export interface BuildServerPolicyDeps {
   config: AppConfig;
@@ -37,7 +38,15 @@ export function buildServerPolicy(deps: BuildServerPolicyDeps) {
         outputRootsCount: b.outputRoots.length,
         inputRootsCount: b.inputRoots?.length ?? 0,
         authConfigured: Boolean(b.authToken),
+        ...(b.artifactTtlHours !== undefined ? { artifactTtlHours: b.artifactTtlHours } : {}),
       }));
+  const jobRetention = deps.jobRunner?.getRetentionStatus
+    ? deps.jobRunner.getRetentionStatus()
+    : {
+        ...resolveJobRetentionConfig(deps.config.jobRunner.retention),
+        timerActive: false,
+        lastSweep: null,
+      };
 
   return {
     platform: process.platform,
@@ -68,6 +77,7 @@ export function buildServerPolicy(deps: BuildServerPolicyDeps) {
       maxArtifactBytes: deps.config.jobRunner.maxArtifactBytes,
       allowedArtifactExts: [...deps.config.jobRunner.allowedArtifactExts],
       auditPayload: deps.config.jobRunner.auditPayload,
+      retention: jobRetention,
       backends: jobBackends,
     },
     captureDefaults: {

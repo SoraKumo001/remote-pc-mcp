@@ -217,12 +217,12 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 
 | ツール | スコープ | 説明 |
 |---|---|---|
-| `job_policy` | `mcp:read` | 有効状態・Read-Only・同時実行上限・アーティファクト上限・許可拡張子・登録バックエンド一覧を秘匿情報なしで照会 |
+| `job_policy` | `mcp:read` | 有効状態・Read-Only・同時実行上限・アーティファクト上限・許可拡張子・TTL 自動クリーンアップ設定（`retention`）・登録バックエンド一覧を秘匿情報なしで照会 |
 | `job_status` | `mcp:read` | 指定バックエンド（`backendId`）の稼働・キュー状態、追跡中 `jobId` の詳細、または追跡中ジョブ一覧（`includeJobs=true` / `state` / `limit`）を取得 |
 | `job_workflows` | `mcp:read` | 許可済み `workflowDirs` 配下のワークフロー JSON 一覧と形式判定（`comfy_api` / `comfy_ui` / `json` / `invalid`）を取得（`apiOnly=true` で実行可能 API 形式のみ抽出） |
 | `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `inputImage` / `inputImages` / `paramsJson` / `args` / `outputDir`） |
 | `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機（既定 `timeoutMs=45000` ms）し、許可拡張子・サイズ上限内の成果物を保存・返却。未完了時は `running` を返すため再呼び出しで分割ポーリング可能 |
-| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel` 含む）および完了済みジョブレコードの整理。`deleteArtifacts=true` 指定時は、削除対象ジョブの `outputDir`（`outputRoots` 配下の厳密なサブディレクトリかつ他ジョブ非共有のものに限定）もディスクから再帰削除 |
+| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel` 含む）および完了済みジョブレコードの整理。`deleteArtifacts=true` 指定時は削除対象ジョブの `outputDir`（`outputRoots` 配下の厳密なサブディレクトリかつ他ジョブ非共有のものに限定）も再帰削除。`olderThanHours`（指定時間以前の完了ジョブのみ対象・実行中ジョブ保護）および `dryRun=true`（削除せず対象と解放見込み容量をプレビュー）にも対応 |
 
 ## 提供ツール（ポリシー・機能照会）
 
@@ -245,7 +245,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 3. **`COMPUTER_USE_READ_ONLY=true` で起動**（画面確認のみ許可）
 4. **ローカル限定管理 UI（`/_admin`）**
    - ローカルの待ち受けポート上の `/_admin`（ループバック `127.0.0.1` / `::1` かつプロキシ転送ヘッダー無しの場合のみ許可、Tailscale Funnel からは常に `403`）。
-   - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**JobRunner の実行中ジョブ一覧・ジョブ履歴の閲覧・個別停止 / 全停止 / 完了済み履歴の整理**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
+   - `owner_code` でサインインし、**KillSwitch の停止・再開（Failsafe 解除）**、**JobRunner の実行中ジョブ一覧・ジョブ履歴の閲覧・個別停止 / 全停止 / 完了済み履歴の整理・TTL スイープ（Dry-Run / 即時実行: `POST /_admin/api/jobs/sweep`）**、**登録済みクライアント・トークンの個別失効（Revoke）**、**最新監査ログの閲覧**を行えます。
    - **KillSwitch と JobRunner の連動**: `/_admin` からの緊急停止、マウス左上フェイルセーフ、`STOP` ファイル作成のいずれかで KillSwitch が発動すると、実行中・待機中のジョブ（CLI 子プロセスツリー・ComfyUI キュー / `/interrupt`・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel`）を自動キャンセルし、履歴へ `cancelled` として記録します。
 
 ### ウィンドウ保護・許可リスト起動・ツール制御の環境変数
@@ -269,6 +269,12 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `JOB_RUNNER_MAX_ARTIFACT_BYTES` | `67108864` | 取得アーティファクト単体の最大バイト数（既定 64MB、最小 1024） |
 | `JOB_RUNNER_ARTIFACT_EXTS` | `.png,.jpg,.jpeg,.webp,.json,.html` | 取得・収集を許可する成果物の拡張子（カンマ区切り） |
 | `JOB_RUNNER_AUDIT_PAYLOAD` | `false` | `false` の場合、`prompt` 等を監査ログ上で文字数と `sha256` 先頭 12 桁へマスク |
+| `JOB_RUNNER_ARTIFACT_TTL_HOURS` | `0` | 完了ジョブ履歴・成果物ディレクトリの自動ローテーション保持時間（時間）。`0` で自動削除無効（例: `168` で 7 日） |
+| `JOB_RUNNER_CLEANUP_INTERVAL_MINUTES` | `60` | TTL 自動スイープの実行間隔（分、下限 `5` 分。有効な TTL 設定時のみタイマー稼働） |
+| `JOB_RUNNER_CLEANUP_ON_STARTUP` | `false` | `true` にすると起動時に初回 TTL スイープを実行 |
+| `JOB_RUNNER_CLEANUP_SWEEP_ORPHANS` | `false` | `true` にすると履歴外の孤立ディレクトリも mtime 基準で回収（通常ディレクトリかつ接頭辞一致・非シンボリックリンクのみ対象） |
+| `JOB_RUNNER_CLEANUP_ORPHAN_PREFIX` | `job_` | 孤立掃引の対象とする `outputRoots` 直下ディレクトリ名の接頭辞（空文字指定は無視され既定値 `job_` を使用） |
+| `JOB_RUNNER_CLEANUP_KEEP_LATEST` | `0` | バックエンド単位で新しい完了ジョブを最低何件保護するか（TTL 超過でも残す件数） |
 | `JOB_BACKENDS` | `""` | 登録するバックエンド ID のカンマ区切り一覧（例: `comfy_local,illugen_cli`） |
 
 #### バックエンド別設定（`JOB_BACKEND_<ID>_*`）
@@ -292,6 +298,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `JOB_BACKEND_<ID>_AUTH_TOKEN` | `""` | `http` バックエンド認証用トークン / API キー（同一オリジンのみに付与し、クロスオリジンリダイレクト時は自動除去、`job_policy` には非公開） |
 | `JOB_BACKEND_<ID>_AUTH_TOKEN_FILE` | `""` | `AUTH_TOKEN` 未指定時にトークンを読み込むローカルファイルパス（シークレットを環境変数に直書きしたくない場合に使用） |
 | `JOB_BACKEND_<ID>_TIMEOUT_MS` | `180000` | ジョブ実行タイムアウト（ミリ秒、最小 `1000`） |
+| `JOB_BACKEND_<ID>_ARTIFACT_TTL_HOURS` | *未設定* | バックエンド個別の TTL 保持時間（時間）上書き。未設定時はグローバル `JOB_RUNNER_ARTIFACT_TTL_HOURS` を継承、`0` で該当バックエンドのみ自動削除対象外 |
 
 設定例（PowerShell、`JOB_BACKENDS` を設定すれば `ENABLE_JOB_RUNNER` 未指定でも自動有効になります）:
 

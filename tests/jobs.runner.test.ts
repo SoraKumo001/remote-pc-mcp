@@ -2005,6 +2005,503 @@ describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
       expect(fs.existsSync(path.join(outRoot, "art_5.json"))).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
+      runner.dispose();
+    }
+  });
+
+  it("sweeps expired job artifacts by TTL with keepLatest, per-backend overrides, readOnly/KillSwitch guards, dryRun, and startup scheduler", async () => {
+    const dir = makeTempDir("rpc_jobs_ttl_sweep_");
+    const outA = path.join(dir, "out_a");
+    const outB = path.join(dir, "out_b");
+    const outRo = path.join(dir, "out_ro");
+    fs.mkdirSync(outA, { recursive: true });
+    fs.mkdirSync(outB, { recursive: true });
+    fs.mkdirSync(outRo, { recursive: true });
+
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/jobs" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jobId: "ext_active", status: "running" }));
+        return;
+      }
+      if (req.method === "DELETE") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cancelled: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const nowMs = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const isoAgo = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+
+    const makeArtifactDir = (root: string, name: string, payload = "hello-artifact-data") => {
+      const d = path.join(root, name);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "result.json"), JSON.stringify({ payload }), "utf8");
+      return d;
+    };
+
+    const dirAOld1 = makeArtifactDir(outA, "job_a_old_1");
+    const dirAOld2 = makeArtifactDir(outA, "job_a_old_2");
+    const dirShared = makeArtifactDir(outA, "job_shared_active");
+    const dirBOld = makeArtifactDir(outB, "job_b_old");
+    const dirRoOld = makeArtifactDir(outRo, "job_ro_old");
+
+    const seededHistory: JobRecord[] = [
+      {
+        jobId: "job_a_old_1",
+        backendId: "http_a",
+        kind: "http",
+        state: "succeeded",
+        createdAt: isoAgo(73),
+        updatedAt: isoAgo(72),
+        outputDir: dirAOld1,
+        artifacts: [],
+      },
+      {
+        jobId: "job_a_old_2",
+        backendId: "http_a",
+        kind: "http",
+        state: "failed",
+        createdAt: isoAgo(49),
+        updatedAt: isoAgo(48),
+        outputDir: dirAOld2,
+        artifacts: [],
+        error: "boom",
+      },
+      {
+        jobId: "job_shared_old",
+        backendId: "http_a",
+        kind: "http",
+        state: "cancelled",
+        createdAt: isoAgo(97),
+        updatedAt: isoAgo(96),
+        outputDir: dirShared,
+        artifacts: [],
+      },
+      {
+        jobId: "job_b_old",
+        backendId: "http_b",
+        kind: "http",
+        state: "succeeded",
+        createdAt: isoAgo(100),
+        updatedAt: isoAgo(100),
+        outputDir: dirBOld,
+        artifacts: [],
+      },
+      {
+        jobId: "job_ro_old",
+        backendId: "http_ro",
+        kind: "http",
+        state: "succeeded",
+        createdAt: isoAgo(100),
+        updatedAt: isoAgo(100),
+        outputDir: dirRoOld,
+        artifacts: [],
+      },
+    ];
+    fs.writeFileSync(path.join(dir, "jobs_history.json"), JSON.stringify(seededHistory, null, 2), "utf8");
+
+    const backendA = makeBackend({ id: "http_a", kind: "http", baseUrl, outputRoots: [outA] });
+    const backendB = makeBackend({
+      id: "http_b",
+      kind: "http",
+      baseUrl,
+      outputRoots: [outB],
+      artifactTtlHours: 0, // per-backend override disables TTL for http_b
+    });
+    const backendRo = makeBackend({
+      id: "http_ro",
+      kind: "http",
+      baseUrl,
+      outputRoots: [outRo],
+      readOnly: true,
+    });
+
+    const config = makeConfig(dir, [backendA, backendB, backendRo], {
+      retention: {
+        artifactTtlHours: 24,
+        cleanupIntervalMinutes: 60,
+        cleanupOnStartup: false,
+        sweepOrphans: false,
+        orphanPrefix: "job_",
+        keepLatest: 1, // protects newest finished job_a_old_2 for http_a even though >24h
+      },
+    });
+    const killSwitch = new KillSwitch(dir);
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(config, killSwitch, audit);
+
+    try {
+      expect(runner.getRetentionStatus().timerActive).toBe(true);
+
+      // Submit an active job sharing dirShared so dirShared must NOT be deleted
+      const activeJob = await runner.submit({ backendId: "http_a", outputDir: dirShared });
+      expect(activeJob.state).toBe("running");
+
+      // 1) Dry-run previews deletions without removing records or files
+      const dryRes = runner.sweepExpiredArtifacts({ trigger: "admin", dryRun: true, nowMs });
+      expect(dryRes.dryRun).toBe(true);
+      expect(dryRes.removedJobs).toBe(2); // job_a_old_1 + job_shared_old (job_a_old_2 kept by keepLatest=1)
+      expect(dryRes.deletedArtifactDirs).toBe(1); // dirAOld1 only
+      expect(dryRes.skippedDirs).toBe(1); // dirShared overlapped with activeJob
+      expect(dryRes.freedBytes).toBeGreaterThan(0);
+      expect(dryRes.candidateJobIds?.sort()).toEqual(["job_a_old_1", "job_shared_old"]);
+      expect(dryRes.candidateDirs).toEqual([dirAOld1]);
+      expect(fs.existsSync(dirAOld1)).toBe(true);
+      expect(runner.getJob("job_a_old_1")).toBeDefined();
+
+      // 2) Automatic timer sweep skips while KillSwitch is engaged
+      killSwitch.engage("maintenance");
+      const ksSkip = runner.sweepExpiredArtifacts({ trigger: "timer", nowMs });
+      expect(ksSkip.skippedReason).toBe("kill_switch");
+      expect(ksSkip.removedJobs).toBe(0);
+      expect(fs.existsSync(dirAOld1)).toBe(true);
+      killSwitch.reset();
+
+      // 3) Re-submit active job (KillSwitch cancelled the prior one) and execute timer sweep
+      const activeJob2 = await runner.submit({ backendId: "http_a", outputDir: dirShared });
+      expect(activeJob2.state).toBe("running");
+
+      // Also verify job_a_old_2 (48h) is still newest finished if we didn't cancel activeJob;
+      // note activeJob was cancelled at real Date.now() so pass keepLatest: 2 to still keep job_a_old_2 + activeJob(cancelled)
+      const sweepRes = runner.sweepExpiredArtifacts({ trigger: "timer", nowMs, keepLatest: 2 });
+      expect(sweepRes.dryRun).toBe(false);
+      expect(sweepRes.removedJobs).toBe(2);
+      expect(sweepRes.deletedArtifactDirs).toBe(1);
+      expect(sweepRes.skippedDirs).toBe(1);
+      expect(sweepRes.freedBytes).toBeGreaterThan(0);
+      expect(fs.existsSync(dirAOld1)).toBe(false);
+      expect(fs.existsSync(dirAOld2)).toBe(true); // protected by keepLatest
+      expect(fs.existsSync(dirShared)).toBe(true); // protected by activeJob2 overlap
+      expect(fs.existsSync(dirBOld)).toBe(true); // protected by per-backend artifactTtlHours=0
+      expect(fs.existsSync(dirRoOld)).toBe(true); // protected by backend readOnly=true
+      expect(runner.getJob("job_a_old_1")).toBeUndefined();
+      expect(runner.getJob("job_shared_old")).toBeUndefined();
+      expect(runner.getJob("job_a_old_2")).toBeDefined();
+      expect(runner.getJob("job_b_old")).toBeDefined();
+      expect(runner.getJob("job_ro_old")).toBeDefined();
+      expect(runner.getJob(activeJob2.jobId)?.state).toBe("running");
+
+      // 4) No-op timer sweep does NOT spam audit.jsonl
+      const auditCountBefore = audit.readRecent(100).filter((a) => a.tool === "job_ttl_sweep").length;
+      const noopRes = runner.sweepExpiredArtifacts({ trigger: "timer", nowMs, keepLatest: 2 });
+      expect(noopRes.removedJobs).toBe(0);
+      expect(noopRes.deletedArtifactDirs).toBe(0);
+      const auditCountAfter = audit.readRecent(100).filter((a) => a.tool === "job_ttl_sweep").length;
+      expect(auditCountAfter).toBe(auditCountBefore);
+
+      // Clean up running job before closing
+      await runner.cancelJob(activeJob2.jobId);
+    } finally {
+      runner.dispose();
+      expect(runner.getRetentionStatus().timerActive).toBe(false);
+    }
+
+    // 5) cleanupOnStartup runs initial sweep automatically on construction
+    const startupDir = makeTempDir("rpc_jobs_ttl_startup_");
+    const startupOut = path.join(startupDir, "out");
+    const staleDir = makeArtifactDir(startupOut, "job_stale_startup");
+    const veryOldIso = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    fs.writeFileSync(
+      path.join(startupDir, "jobs_history.json"),
+      JSON.stringify([
+        {
+          jobId: "job_stale_startup",
+          backendId: "http_s",
+          kind: "http",
+          state: "succeeded",
+          createdAt: veryOldIso,
+          updatedAt: veryOldIso,
+          outputDir: staleDir,
+          artifacts: [],
+        },
+      ]),
+      "utf8",
+    );
+    const startupCfg = makeConfig(
+      startupDir,
+      [makeBackend({ id: "http_s", kind: "http", baseUrl, outputRoots: [startupOut] })],
+      {
+        retention: {
+          artifactTtlHours: 1,
+          cleanupIntervalMinutes: 60,
+          cleanupOnStartup: true,
+          sweepOrphans: false,
+          orphanPrefix: "job_",
+          keepLatest: 0,
+        },
+      },
+    );
+    const startupRunner = new JobRunner(startupCfg, new KillSwitch(startupDir), new AuditLogger(startupDir, true, false));
+    try {
+      expect(fs.existsSync(staleDir)).toBe(false);
+      expect(startupRunner.listJobs().totalCount).toBe(0);
+      expect(startupRunner.getRetentionStatus().lastSweep?.trigger).toBe("startup");
+      expect(startupRunner.getRetentionStatus().lastSweep?.removedJobs).toBe(1);
+    } finally {
+      startupRunner.dispose();
+    }
+  });
+
+  it("sweeps only eligible prefixed orphan directories and protects non-prefixed, fresh-child, active, and symlinked dirs", async () => {
+    const dir = makeTempDir("rpc_jobs_ttl_orphans_");
+    const outRoot = path.join(dir, "out");
+    const outsideTarget = path.join(dir, "outside_secret");
+    fs.mkdirSync(outRoot, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.writeFileSync(path.join(outsideTarget, "important.txt"), "do-not-delete", "utf8");
+
+    const nowMs = Date.now();
+    const oldTime = new Date(nowMs - 72 * 3_600_000);
+    const freshTime = new Date(nowMs - 10 * 60_000);
+
+    // 1) Eligible old orphan directory
+    const oldOrphan = path.join(outRoot, "job_orphan_old");
+    fs.mkdirSync(oldOrphan, { recursive: true });
+    const oldOrphanFile = path.join(oldOrphan, "a.json");
+    fs.writeFileSync(oldOrphanFile, "{\"old\":true}", "utf8");
+    fs.utimesSync(oldOrphanFile, oldTime, oldTime);
+    fs.utimesSync(oldOrphan, oldTime, oldTime);
+
+    // 2) Directory mtime is old, but contains a recently written child -> must be protected
+    const recentChildOrphan = path.join(outRoot, "job_orphan_recent_child");
+    fs.mkdirSync(recentChildOrphan, { recursive: true });
+    const recentFile = path.join(recentChildOrphan, "fresh.json");
+    fs.writeFileSync(recentFile, "{\"fresh\":true}", "utf8");
+    fs.utimesSync(recentFile, freshTime, freshTime);
+    fs.utimesSync(recentChildOrphan, oldTime, oldTime);
+
+    // 3) Old directory without matching prefix -> must be protected
+    const nonPrefixed = path.join(outRoot, "manual_archive");
+    fs.mkdirSync(nonPrefixed, { recursive: true });
+    const manualFile = path.join(nonPrefixed, "keep.json");
+    fs.writeFileSync(manualFile, "{\"keep\":true}", "utf8");
+    fs.utimesSync(manualFile, oldTime, oldTime);
+    fs.utimesSync(nonPrefixed, oldTime, oldTime);
+
+    // 4) Symlink / junction with job_ prefix pointing outside -> must be skipped and target untouched
+    const symlinkPath = path.join(outRoot, "job_symlink_escape");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideTarget, symlinkPath, process.platform === "win32" ? "junction" : "dir");
+      symlinkCreated = true;
+    } catch {
+      // ignore if environment forbids symlink/junction creation
+    }
+
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/jobs" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jobId: "ext_keep", status: "running" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const backend = makeBackend({ id: "http_orph", kind: "http", baseUrl, outputRoots: [outRoot] });
+    const config = makeConfig(dir, [backend], {
+      retention: {
+        artifactTtlHours: 24,
+        cleanupIntervalMinutes: 60,
+        cleanupOnStartup: false,
+        sweepOrphans: true,
+        orphanPrefix: "job_",
+        keepLatest: 0,
+      },
+    });
+    const runner = new JobRunner(config, new KillSwitch(dir), new AuditLogger(dir, true, false));
+    try {
+      // 5) Active job whose outputDir is prefixed and aged manually -> protected by overlap check
+      const activeDir = path.join(outRoot, "job_active_dir");
+      fs.mkdirSync(activeDir, { recursive: true });
+      const activeRec = await runner.submit({ backendId: "http_orph", outputDir: activeDir });
+      fs.utimesSync(activeDir, oldTime, oldTime);
+
+      const dryRes = runner.sweepExpiredArtifacts({ trigger: "admin", dryRun: true, nowMs });
+      expect(dryRes.deletedOrphanDirs).toBe(1);
+      expect(dryRes.candidateDirs).toEqual([oldOrphan]);
+      expect(fs.existsSync(oldOrphan)).toBe(true);
+
+      const realRes = runner.sweepExpiredArtifacts({ trigger: "admin", dryRun: false, nowMs });
+      expect(realRes.deletedOrphanDirs).toBe(1);
+      expect(realRes.freedBytes).toBeGreaterThan(0);
+      expect(fs.existsSync(oldOrphan)).toBe(false);
+      expect(fs.existsSync(recentChildOrphan)).toBe(true);
+      expect(fs.existsSync(nonPrefixed)).toBe(true);
+      expect(fs.existsSync(activeDir)).toBe(true);
+      expect(fs.existsSync(path.join(outsideTarget, "important.txt"))).toBe(true);
+      if (symlinkCreated) {
+        expect(realRes.skippedDirs).toBeGreaterThanOrEqual(2); // symlink + activeDir
+      }
+
+      await runner.cancelJob(activeRec.jobId);
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it("supports olderThanHours and dryRun in MCP job_cleanup, exposes retention in job_policy, and parses retention env vars", async () => {
+    const savedEnv: Record<string, string | undefined> = {};
+    const envOverrides: Record<string, string> = {
+      JOB_BACKENDS: "env_demo",
+      JOB_BACKEND_ENV_DEMO_KIND: "http",
+      JOB_BACKEND_ENV_DEMO_URL: "http://127.0.0.1:9999",
+      JOB_BACKEND_ENV_DEMO_ARTIFACT_TTL_HOURS: "72",
+      JOB_RUNNER_ARTIFACT_TTL_HOURS: "168",
+      JOB_RUNNER_CLEANUP_INTERVAL_MINUTES: "2", // clamped to 5
+      JOB_RUNNER_CLEANUP_ON_STARTUP: "true",
+      JOB_RUNNER_CLEANUP_SWEEP_ORPHANS: "true",
+      JOB_RUNNER_CLEANUP_ORPHAN_PREFIX: "   ", // empty falls back to "job_"
+      JOB_RUNNER_CLEANUP_KEEP_LATEST: "3",
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+    try {
+      const parsed = loadConfig();
+      expect(parsed.jobRunner.retention).toEqual({
+        artifactTtlHours: 168,
+        cleanupIntervalMinutes: 5,
+        cleanupOnStartup: true,
+        sweepOrphans: true,
+        orphanPrefix: "job_",
+        keepLatest: 3,
+      });
+      expect(parsed.jobRunner.backends.get("env_demo")?.artifactTtlHours).toBe(72);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    const dir = makeTempDir("rpc_jobs_cleanup_age_");
+    const outRoot = path.join(dir, "outputs");
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/jobs" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jobId: "ext_live", status: "running" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const oldDir = path.join(outRoot, "job_old_finished");
+    const freshDir = path.join(outRoot, "job_fresh_finished");
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.mkdirSync(freshDir, { recursive: true });
+    fs.writeFileSync(path.join(oldDir, "out.json"), "{\"old\":1}", "utf8");
+    fs.writeFileSync(path.join(freshDir, "out.json"), "{\"fresh\":1}", "utf8");
+
+    const nowMs = Date.now();
+    fs.writeFileSync(
+      path.join(dir, "jobs_history.json"),
+      JSON.stringify([
+        {
+          jobId: "job_old_finished",
+          backendId: "http_age",
+          kind: "http",
+          state: "succeeded",
+          createdAt: new Date(nowMs - 49 * 3_600_000).toISOString(),
+          updatedAt: new Date(nowMs - 48 * 3_600_000).toISOString(),
+          outputDir: oldDir,
+          artifacts: [],
+        },
+        {
+          jobId: "job_fresh_finished",
+          backendId: "http_age",
+          kind: "http",
+          state: "succeeded",
+          createdAt: new Date(nowMs - 2 * 3_600_000).toISOString(),
+          updatedAt: new Date(nowMs - 1 * 3_600_000).toISOString(),
+          outputDir: freshDir,
+          artifacts: [],
+        },
+      ]),
+      "utf8",
+    );
+
+    const backend = makeBackend({ id: "http_age", kind: "http", baseUrl, outputRoots: [outRoot] });
+    const config = makeConfig(dir, [backend]);
+    const killSwitch = new KillSwitch(dir);
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(config, killSwitch, audit);
+
+    const server = new McpServer({ name: "jobs-age-test", version: "1.0.0" }, { capabilities: { tools: {} } });
+    registerJobTools(server, {
+      config,
+      jobRunner: runner,
+      killSwitch,
+      audit,
+      scopes: ["mcp:read", "mcp:write"],
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "jobs-age-client", version: "1.0.0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      const runningJob = await runner.submit({ backendId: "http_age" });
+      expect(runningJob.state).toBe("running");
+
+      const policyRes = await client.callTool({ name: "job_policy", arguments: {} });
+      const policyJson = JSON.parse((policyRes.content as Array<{ text: string }>)[0].text);
+      expect(policyJson.retention).toMatchObject({
+        artifactTtlHours: 0,
+        cleanupIntervalMinutes: 60,
+        orphanPrefix: "job_",
+        timerActive: false,
+      });
+
+      // Dry-run with olderThanHours=24 targets only job_old_finished (leaves fresh & running untouched)
+      const dryRes = await client.callTool({
+        name: "job_cleanup",
+        arguments: { olderThanHours: 24, deleteArtifacts: true, dryRun: true },
+      });
+      expect(dryRes.isError).toBeFalsy();
+      const dryJson = JSON.parse((dryRes.content as Array<{ text: string }>)[0].text);
+      expect(dryJson).toMatchObject({
+        dryRun: true,
+        cancelled: 0,
+        removedFinished: 1,
+        candidateJobIds: ["job_old_finished"],
+        deletedArtifactDirs: 1,
+        skippedArtifactDirs: 0,
+        candidateDirs: [oldDir],
+      });
+      expect(dryJson.freedBytes).toBeGreaterThan(0);
+      expect(fs.existsSync(oldDir)).toBe(true);
+
+      // Actual cleanup with olderThanHours=24 removes only job_old_finished + oldDir
+      const realRes = await client.callTool({
+        name: "job_cleanup",
+        arguments: { olderThanHours: 24, deleteArtifacts: true },
+      });
+      expect(realRes.isError).toBeFalsy();
+      const realJson = JSON.parse((realRes.content as Array<{ text: string }>)[0].text);
+      expect(realJson).toEqual({
+        cancelled: 0,
+        removedFinished: 1,
+        deletedArtifactDirs: 1,
+        skippedArtifactDirs: 0,
+      });
+      expect(fs.existsSync(oldDir)).toBe(false);
+      expect(fs.existsSync(freshDir)).toBe(true);
+      expect(runner.getJob("job_old_finished")).toBeUndefined();
+      expect(runner.getJob("job_fresh_finished")).toBeDefined();
+      expect(runner.getJob(runningJob.jobId)?.state).toBe("running");
+
+      await runner.cancelJob(runningJob.jobId);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+      runner.dispose();
     }
   });
 });

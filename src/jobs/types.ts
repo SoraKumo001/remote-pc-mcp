@@ -69,6 +69,52 @@ export interface JobArtifactPolicy {
   maxArtifactBytes: number;
 }
 
+export type JobSweepTrigger = "timer" | "startup" | "admin" | "mcp";
+
+export interface JobSweepOptions {
+  dryRun?: boolean;
+  ttlHours?: number;
+  sweepOrphans?: boolean;
+  backendId?: string;
+  keepLatest?: number;
+  trigger?: JobSweepTrigger;
+  nowMs?: number;
+  actor?: string;
+  sessionId?: string;
+  bypassSafetyChecks?: boolean;
+}
+
+export interface JobSweepResult {
+  ts: string;
+  trigger: JobSweepTrigger;
+  dryRun: boolean;
+  skippedReason?: string;
+  removedJobs: number;
+  deletedArtifactDirs: number;
+  deletedOrphanDirs: number;
+  skippedDirs: number;
+  freedBytes: number;
+  candidateJobIds?: string[];
+  candidateDirs?: string[];
+}
+
+export interface JobRetentionStatus {
+  artifactTtlHours: number;
+  cleanupIntervalMinutes: number;
+  cleanupOnStartup: boolean;
+  sweepOrphans: boolean;
+  orphanPrefix: string;
+  keepLatest: number;
+  timerActive: boolean;
+  lastSweep: JobSweepResult | null;
+}
+
+export interface JobCleanupOptions {
+  olderThanHours?: number;
+  dryRun?: boolean;
+  nowMs?: number;
+}
+
 export interface JobAdapter {
   readonly kind: JobBackendConfig["kind"];
   checkStatus(backend: JobBackendConfig, signal: AbortSignal): Promise<Omit<BackendStatus, "id" | "kind" | "enabled" | "readOnly">>;

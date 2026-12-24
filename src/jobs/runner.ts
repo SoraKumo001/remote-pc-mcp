@@ -2,7 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AppConfig, JobBackendConfig } from "../config.js";
+import {
+  resolveJobRetentionConfig,
+  type AppConfig,
+  type JobBackendConfig,
+  type JobRetentionConfig,
+} from "../config.js";
 import type { AuditLogger } from "../safety/audit.js";
 import type { KillSwitch } from "../safety/killSwitch.js";
 import { LocalCliJobAdapter } from "./adapters/cli.js";
@@ -11,10 +16,14 @@ import { HttpJobAdapter } from "./adapters/http.js";
 import type {
   BackendStatus,
   JobAdapter,
+  JobCleanupOptions,
   JobListOptions,
   JobRecord,
+  JobRetentionStatus,
   JobState,
   JobSubmitInput,
+  JobSweepOptions,
+  JobSweepResult,
   WorkflowEntry,
   WorkflowFormat,
 } from "./types.js";
@@ -94,6 +103,52 @@ function pathsOverlap(normA: string, normB: string): boolean {
   return normA.startsWith(`${normB}${sep}`) || normB.startsWith(`${normA}${sep}`);
 }
 
+function isSymlinkPath(targetPath: string): boolean {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function inspectDirectoryTreeStats(
+  dirPath: string,
+  maxDepth = 8,
+): { latestMtimeMs: number; totalBytes: number } {
+  let latestMtimeMs = 0;
+  let totalBytes = 0;
+
+  const walk = (current: string, depth: number) => {
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(current);
+    } catch {
+      return;
+    }
+    if (lst.isSymbolicLink()) return;
+    if (lst.mtimeMs > latestMtimeMs) {
+      latestMtimeMs = lst.mtimeMs;
+    }
+    if (lst.isFile()) {
+      totalBytes += lst.size;
+      return;
+    }
+    if (!lst.isDirectory() || depth >= maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      walk(path.join(current, ent.name), depth + 1);
+    }
+  };
+
+  walk(dirPath, 0);
+  return { latestMtimeMs, totalBytes };
+}
+
 function isWithinAllowedRoots(candidatePath: string, roots: string[]): boolean {
   if (roots.length === 0) return false;
   const resolvedCandidate = fs.existsSync(candidatePath)
@@ -135,6 +190,9 @@ export class JobRunner {
   private readonly adapters: Record<string, JobAdapter>;
   private readonly historyFile: string;
   private unsubscribeKillSwitch?: () => void;
+  private sweepTimer?: ReturnType<typeof setInterval>;
+  private isSweeping = false;
+  private lastSweep: JobSweepResult | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -151,11 +209,65 @@ export class JobRunner {
     this.unsubscribeKillSwitch = this.killSwitch.onEngage((reason) => {
       return this.cancelActiveJobs(`Cancelled by KillSwitch: ${reason}`, "killswitch", "killswitch").then(() => {});
     });
+    this.initRetentionScheduler();
+  }
+
+  private getRetentionConfig(): JobRetentionConfig {
+    return resolveJobRetentionConfig(this.config.jobRunner.retention);
+  }
+
+  private getEffectiveTtlHours(backend: JobBackendConfig, overrideTtlHours?: number): number {
+    if (overrideTtlHours !== undefined && Number.isFinite(overrideTtlHours)) {
+      return Math.max(0, overrideTtlHours);
+    }
+    if (backend.artifactTtlHours !== undefined && Number.isFinite(backend.artifactTtlHours)) {
+      return Math.max(0, backend.artifactTtlHours);
+    }
+    return this.getRetentionConfig().artifactTtlHours;
+  }
+
+  private hasAnyEffectiveTtl(): boolean {
+    const retention = this.getRetentionConfig();
+    if (retention.artifactTtlHours > 0) return true;
+    for (const backend of this.config.jobRunner.backends.values()) {
+      if (backend.enabled && !backend.readOnly && (backend.artifactTtlHours ?? 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private initRetentionScheduler(): void {
+    if (!this.config.jobRunner.enableJobs || !this.hasAnyEffectiveTtl()) {
+      return;
+    }
+    const retention = this.getRetentionConfig();
+    if (retention.cleanupOnStartup) {
+      this.sweepExpiredArtifacts({ trigger: "startup" });
+    }
+    const intervalMs = retention.cleanupIntervalMinutes * 60 * 1000;
+    this.sweepTimer = setInterval(() => {
+      this.sweepExpiredArtifacts({ trigger: "timer" });
+    }, intervalMs);
+    this.sweepTimer.unref?.();
   }
 
   dispose(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
     this.unsubscribeKillSwitch?.();
     this.unsubscribeKillSwitch = undefined;
+  }
+
+  getRetentionStatus(): JobRetentionStatus {
+    const retention = this.getRetentionConfig();
+    return {
+      ...retention,
+      timerActive: Boolean(this.sweepTimer),
+      lastSweep: this.lastSweep,
+    };
   }
 
   private loadPersistedHistory(): void {
@@ -199,6 +311,7 @@ export class JobRunner {
       outputRootsCount: b.outputRoots.length,
       inputRootsCount: b.inputRoots?.length ?? 0,
       authConfigured: Boolean(b.authToken),
+      ...(b.artifactTtlHours !== undefined ? { artifactTtlHours: b.artifactTtlHours } : {}),
     }));
   }
 
@@ -638,27 +751,36 @@ export class JobRunner {
     return record;
   }
 
-  private deleteArtifactDirsForRecords(removedRecords: JobRecord[]): {
-    deletedArtifactDirs: number;
+  private evaluateArtifactDirsForRecords(
+    removedRecords: JobRecord[],
+    remainingRecords: JobRecord[],
+  ): {
+    deletableDirs: Array<{ resolvedDir: string; realDir: string; bytes: number }>;
     skippedArtifactDirs: number;
+    seenKeys: Set<string>;
   } {
-    const remainingNormDirs = [...this.jobs.values()]
+    const remainingNormDirs = remainingRecords
       .map((r) => (r.outputDir ? normalizePathForCompare(r.outputDir) : ""))
       .filter(Boolean);
     const forbidden = [os.homedir(), this.config.confDir];
 
-    let deletedArtifactDirs = 0;
+    const deletableDirs: Array<{ resolvedDir: string; realDir: string; bytes: number }> = [];
     let skippedArtifactDirs = 0;
-    const seen = new Set<string>();
+    const seenKeys = new Set<string>();
 
     for (const rec of removedRecords) {
       if (!rec.outputDir) continue;
       const resolvedDir = path.resolve(rec.outputDir);
       const dedupKey = resolvedDir.toLowerCase().replace(/[\\/]+$/, "");
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
 
       if (!fs.existsSync(resolvedDir)) continue;
+
+      if (isSymlinkPath(resolvedDir)) {
+        skippedArtifactDirs++;
+        continue;
+      }
 
       const backend = this.config.jobRunner.backends.get(rec.backendId);
       if (!backend || !isStrictSubpathOfRoots(resolvedDir, backend.outputRoots, forbidden)) {
@@ -673,14 +795,298 @@ export class JobRunner {
       }
 
       try {
-        fs.rmSync(fs.realpathSync(resolvedDir), { recursive: true, force: true });
-        deletedArtifactDirs++;
+        const realDir = fs.realpathSync(resolvedDir);
+        const { totalBytes } = inspectDirectoryTreeStats(realDir);
+        deletableDirs.push({ resolvedDir, realDir, bytes: totalBytes });
       } catch {
         skippedArtifactDirs++;
       }
     }
 
-    return { deletedArtifactDirs, skippedArtifactDirs };
+    return { deletableDirs, skippedArtifactDirs, seenKeys };
+  }
+
+  private deleteArtifactDirsForRecords(removedRecords: JobRecord[]): {
+    deletedArtifactDirs: number;
+    skippedArtifactDirs: number;
+    freedBytes: number;
+    seenKeys: Set<string>;
+  } {
+    const evaluated = this.evaluateArtifactDirsForRecords(removedRecords, [...this.jobs.values()]);
+    let deletedArtifactDirs = 0;
+    let skippedArtifactDirs = evaluated.skippedArtifactDirs;
+    let freedBytes = 0;
+
+    for (const item of evaluated.deletableDirs) {
+      try {
+        fs.rmSync(item.realDir, { recursive: true, force: true });
+        deletedArtifactDirs++;
+        freedBytes += item.bytes;
+      } catch {
+        skippedArtifactDirs++;
+      }
+    }
+
+    return { deletedArtifactDirs, skippedArtifactDirs, freedBytes, seenKeys: evaluated.seenKeys };
+  }
+
+  sweepExpiredArtifacts(options?: JobSweepOptions): JobSweepResult {
+    const trigger = options?.trigger ?? "admin";
+    const dryRun = Boolean(options?.dryRun);
+    const nowMs = options?.nowMs ?? Date.now();
+    const ts = new Date(nowMs).toISOString();
+
+    if (this.isSweeping) {
+      return {
+        ts,
+        trigger,
+        dryRun,
+        skippedReason: "sweep_in_progress",
+        removedJobs: 0,
+        deletedArtifactDirs: 0,
+        deletedOrphanDirs: 0,
+        skippedDirs: 0,
+        freedBytes: 0,
+      };
+    }
+
+    const isAutomatic = trigger === "timer" || trigger === "startup";
+    if (isAutomatic) {
+      if (this.config.jobRunner.jobsReadOnly) {
+        return {
+          ts,
+          trigger,
+          dryRun,
+          skippedReason: "read_only",
+          removedJobs: 0,
+          deletedArtifactDirs: 0,
+          deletedOrphanDirs: 0,
+          skippedDirs: 0,
+          freedBytes: 0,
+        };
+      }
+      if (this.killSwitch.check().stopped) {
+        return {
+          ts,
+          trigger,
+          dryRun,
+          skippedReason: "kill_switch",
+          removedJobs: 0,
+          deletedArtifactDirs: 0,
+          deletedOrphanDirs: 0,
+          skippedDirs: 0,
+          freedBytes: 0,
+        };
+      }
+    } else if (!dryRun && !options?.bypassSafetyChecks) {
+      this.killSwitch.assertAllowed();
+      if (this.config.jobRunner.jobsReadOnly) {
+        throw new Error("Job runner is in read-only mode.");
+      }
+    }
+
+    const filterBackendId = options?.backendId?.trim().toLowerCase() || undefined;
+    if (filterBackendId && !this.config.jobRunner.backends.has(filterBackendId)) {
+      throw new Error(`Unknown job backend: ${options?.backendId}`);
+    }
+
+    this.isSweeping = true;
+    try {
+      const retention = this.getRetentionConfig();
+      const keepLatest =
+        options?.keepLatest !== undefined && Number.isFinite(options.keepLatest)
+          ? Math.max(0, Math.trunc(options.keepLatest))
+          : retention.keepLatest;
+
+      // Phase A: History-based expired finished jobs
+      const finishedByBackend = new Map<string, JobRecord[]>();
+      for (const rec of this.jobs.values()) {
+        if (rec.state === "queued" || rec.state === "running") continue;
+        const bId = rec.backendId.toLowerCase();
+        if (filterBackendId && bId !== filterBackendId) continue;
+        const list = finishedByBackend.get(bId) ?? [];
+        list.push(rec);
+        finishedByBackend.set(bId, list);
+      }
+
+      const expiredRecords: JobRecord[] = [];
+      for (const [bId, recs] of finishedByBackend.entries()) {
+        const backend = this.config.jobRunner.backends.get(bId);
+        if (!backend || backend.readOnly) continue;
+        const ttlHours = this.getEffectiveTtlHours(backend, options?.ttlHours);
+        if (ttlHours <= 0) continue;
+        const ttlMs = ttlHours * 3_600_000;
+
+        recs.sort((a, b) => {
+          const tb = Date.parse(b.updatedAt || b.createdAt) || 0;
+          const ta = Date.parse(a.updatedAt || a.createdAt) || 0;
+          return tb - ta;
+        });
+
+        for (const rec of recs.slice(keepLatest)) {
+          const updatedMs = Date.parse(rec.updatedAt || rec.createdAt);
+          if (!Number.isFinite(updatedMs)) continue;
+          if (nowMs - updatedMs > ttlMs) {
+            expiredRecords.push(rec);
+          }
+        }
+      }
+
+      const expiredIdSet = new Set(expiredRecords.map((r) => r.jobId));
+      const remainingRecords = [...this.jobs.values()].filter((r) => !expiredIdSet.has(r.jobId));
+
+      let deletedArtifactDirs = 0;
+      let skippedDirs = 0;
+      let freedBytes = 0;
+      const candidateJobIds = expiredRecords.map((r) => r.jobId);
+      const candidateDirs: string[] = [];
+      let seenKeys: Set<string>;
+
+      if (dryRun) {
+        const evalRes = this.evaluateArtifactDirsForRecords(expiredRecords, remainingRecords);
+        deletedArtifactDirs = evalRes.deletableDirs.length;
+        skippedDirs += evalRes.skippedArtifactDirs;
+        for (const d of evalRes.deletableDirs) {
+          freedBytes += d.bytes;
+          candidateDirs.push(d.resolvedDir);
+        }
+        seenKeys = evalRes.seenKeys;
+      } else {
+        for (const rec of expiredRecords) {
+          this.jobs.delete(rec.jobId);
+        }
+        const delRes = this.deleteArtifactDirsForRecords(expiredRecords);
+        deletedArtifactDirs = delRes.deletedArtifactDirs;
+        skippedDirs += delRes.skippedArtifactDirs;
+        freedBytes += delRes.freedBytes;
+        seenKeys = delRes.seenKeys;
+        if (expiredRecords.length > 0) {
+          this.persistHistory();
+        }
+      }
+
+      // Phase B: Optional orphan directory scan (depth 1 under outputRoots matching orphanPrefix)
+      let deletedOrphanDirs = 0;
+      const effectiveSweepOrphans = options?.sweepOrphans ?? retention.sweepOrphans;
+      const orphanPrefix = retention.orphanPrefix.trim();
+
+      if (effectiveSweepOrphans && orphanPrefix.length > 0) {
+        const remainingNormDirs = remainingRecords
+          .map((r) => (r.outputDir ? normalizePathForCompare(r.outputDir) : ""))
+          .filter(Boolean);
+        const forbidden = [os.homedir(), this.config.confDir];
+        const seenOrphanKeys = new Set<string>(seenKeys);
+
+        const targetBackends = filterBackendId
+          ? [this.config.jobRunner.backends.get(filterBackendId)!]
+          : [...this.config.jobRunner.backends.values()];
+
+        for (const backend of targetBackends) {
+          if (!backend.enabled || backend.readOnly) continue;
+          const ttlHours = this.getEffectiveTtlHours(backend, options?.ttlHours);
+          if (ttlHours <= 0) continue;
+          const ttlMs = ttlHours * 3_600_000;
+
+          for (const root of backend.outputRoots) {
+            if (!fs.existsSync(root)) continue;
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(root, { withFileTypes: true });
+            } catch {
+              continue;
+            }
+            for (const ent of entries) {
+              if (!ent.name.startsWith(orphanPrefix)) continue;
+              const fullPath = path.resolve(root, ent.name);
+              const dedupKey = fullPath.toLowerCase().replace(/[\\/]+$/, "");
+              if (seenOrphanKeys.has(dedupKey)) continue;
+              seenOrphanKeys.add(dedupKey);
+
+              let lst: fs.Stats;
+              try {
+                lst = fs.lstatSync(fullPath);
+              } catch {
+                continue;
+              }
+              if (lst.isSymbolicLink()) {
+                skippedDirs++;
+                continue;
+              }
+              if (!lst.isDirectory()) continue;
+
+              if (!isStrictSubpathOfRoots(fullPath, backend.outputRoots, forbidden)) {
+                skippedDirs++;
+                continue;
+              }
+
+              const normTarget = normalizePathForCompare(fullPath);
+              if (remainingNormDirs.some((other) => pathsOverlap(normTarget, other))) {
+                skippedDirs++;
+                continue;
+              }
+
+              const stats = inspectDirectoryTreeStats(fullPath);
+              if (stats.latestMtimeMs > 0 && nowMs - stats.latestMtimeMs > ttlMs) {
+                if (dryRun) {
+                  deletedOrphanDirs++;
+                  freedBytes += stats.totalBytes;
+                  candidateDirs.push(fullPath);
+                } else {
+                  try {
+                    fs.rmSync(fs.realpathSync(fullPath), { recursive: true, force: true });
+                    deletedOrphanDirs++;
+                    freedBytes += stats.totalBytes;
+                  } catch {
+                    skippedDirs++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const result: JobSweepResult = {
+        ts,
+        trigger,
+        dryRun,
+        removedJobs: expiredRecords.length,
+        deletedArtifactDirs,
+        deletedOrphanDirs,
+        skippedDirs,
+        freedBytes,
+        ...(dryRun ? { candidateJobIds, candidateDirs } : {}),
+      };
+
+      this.lastSweep = result;
+
+      const didWork =
+        result.removedJobs > 0 || result.deletedArtifactDirs > 0 || result.deletedOrphanDirs > 0;
+      if (trigger === "admin" || trigger === "mcp" || dryRun || didWork) {
+        this.audit.log({
+          tool: "job_ttl_sweep",
+          ok: true,
+          actor: options?.actor ?? (trigger === "admin" ? "local-admin" : "system"),
+          sessionId: options?.sessionId ?? trigger,
+          details: {
+            trigger,
+            dryRun,
+            backendId: filterBackendId ?? null,
+            ttlHours: options?.ttlHours ?? null,
+            sweepOrphans: effectiveSweepOrphans,
+            removedJobs: result.removedJobs,
+            deletedArtifactDirs: result.deletedArtifactDirs,
+            deletedOrphanDirs: result.deletedOrphanDirs,
+            skippedDirs: result.skippedDirs,
+            freedBytes: result.freedBytes,
+          },
+        });
+      }
+
+      return result;
+    } finally {
+      this.isSweeping = false;
+    }
   }
 
   async cleanup(
@@ -689,14 +1095,41 @@ export class JobRunner {
     actor?: string,
     sessionId?: string,
     deleteArtifacts = false,
+    options?: JobCleanupOptions,
   ) {
+    const dryRun = Boolean(options?.dryRun);
+    const hasAgeFilter =
+      options?.olderThanHours !== undefined && Number.isFinite(options.olderThanHours);
+    const olderThanHours = hasAgeFilter ? Math.max(0, options!.olderThanHours!) : undefined;
+    const nowMs = options?.nowMs ?? Date.now();
+
     this.killSwitch.assertAllowed();
-    if (this.config.jobRunner.jobsReadOnly) {
+    if (!dryRun && this.config.jobRunner.jobsReadOnly) {
       throw new Error("Job runner is in read-only mode.");
     }
     if (jobId) {
-      const ac = this.controllers.get(jobId);
       const rec = this.jobs.get(jobId);
+      if (dryRun) {
+        const remainingRecords = [...this.jobs.values()].filter((r) => r.jobId !== jobId);
+        const evalRes =
+          deleteArtifacts && rec
+            ? this.evaluateArtifactDirsForRecords([rec], remainingRecords)
+            : null;
+        return {
+          dryRun: true,
+          removed: rec ? 1 : 0,
+          candidateJobIds: rec ? [jobId] : [],
+          ...(deleteArtifacts
+            ? {
+                deletedArtifactDirs: evalRes?.deletableDirs.length ?? 0,
+                skippedArtifactDirs: evalRes?.skippedArtifactDirs ?? 0,
+                freedBytes: evalRes?.deletableDirs.reduce((sum, d) => sum + d.bytes, 0) ?? 0,
+                candidateDirs: evalRes?.deletableDirs.map((d) => d.resolvedDir) ?? [],
+              }
+            : {}),
+        };
+      }
+      const ac = this.controllers.get(jobId);
       if (cancelRunning && ac) {
         ac.abort();
         this.controllers.delete(jobId);
@@ -723,22 +1156,81 @@ export class JobRunner {
           ok: true,
           actor,
           sessionId,
-          details: { jobId, cancelRunning, deleteArtifacts: true, ...artRes },
+          details: {
+            jobId,
+            cancelRunning,
+            deleteArtifacts: true,
+            deletedArtifactDirs: artRes.deletedArtifactDirs,
+            skippedArtifactDirs: artRes.skippedArtifactDirs,
+          },
         });
-        return { removed: rec ? 1 : 0, ...artRes };
+        return {
+          removed: rec ? 1 : 0,
+          deletedArtifactDirs: artRes.deletedArtifactDirs,
+          skippedArtifactDirs: artRes.skippedArtifactDirs,
+        };
       }
 
       this.audit.log({ tool: "job_cleanup", ok: true, actor, sessionId, details: { jobId, cancelRunning } });
       return { removed: rec ? 1 : 0 };
     }
 
+    const cutoffMs = olderThanHours !== undefined ? nowMs - olderThanHours * 3_600_000 : null;
     const finishedIds = [...this.jobs.entries()]
-      .filter(([, r]) => r.state !== "queued" && r.state !== "running")
+      .filter(([, r]) => {
+        if (r.state === "queued" || r.state === "running") return false;
+        if (cutoffMs !== null) {
+          const updatedMs = Date.parse(r.updatedAt || r.createdAt);
+          if (!Number.isFinite(updatedMs)) return false;
+          return updatedMs <= cutoffMs;
+        }
+        return true;
+      })
       .map(([id]) => id);
+
+    // When olderThanHours is specified, only finished jobs matching the age threshold are targeted;
+    // active running/queued jobs are intentionally preserved.
+    const shouldCancelRunning = cancelRunning && cutoffMs === null;
+
+    if (dryRun) {
+      const activeIds: string[] = [];
+      if (shouldCancelRunning) {
+        const set = new Set<string>(this.controllers.keys());
+        for (const [id, rec] of this.jobs.entries()) {
+          if (rec.state === "queued" || rec.state === "running") {
+            set.add(id);
+          }
+        }
+        activeIds.push(...set);
+      }
+      const candidateIdSet = new Set<string>([...finishedIds, ...activeIds]);
+      const candidateRecords = [...candidateIdSet]
+        .map((id) => this.jobs.get(id))
+        .filter((r): r is JobRecord => Boolean(r));
+      const remainingRecords = [...this.jobs.values()].filter((r) => !candidateIdSet.has(r.jobId));
+      const evalRes = deleteArtifacts
+        ? this.evaluateArtifactDirsForRecords(candidateRecords, remainingRecords)
+        : null;
+      return {
+        dryRun: true,
+        cancelled: activeIds.length,
+        removedFinished: finishedIds.length,
+        candidateJobIds: [...candidateIdSet],
+        ...(olderThanHours !== undefined ? { olderThanHours } : {}),
+        ...(deleteArtifacts
+          ? {
+              deletedArtifactDirs: evalRes?.deletableDirs.length ?? 0,
+              skippedArtifactDirs: evalRes?.skippedArtifactDirs ?? 0,
+              freedBytes: evalRes?.deletableDirs.reduce((sum, d) => sum + d.bytes, 0) ?? 0,
+              candidateDirs: evalRes?.deletableDirs.map((d) => d.resolvedDir) ?? [],
+            }
+          : {}),
+      };
+    }
 
     let cancelled = 0;
     const cancelledIds: string[] = [];
-    if (cancelRunning) {
+    if (shouldCancelRunning) {
       const activeIds = new Set<string>(this.controllers.keys());
       for (const [id, rec] of this.jobs.entries()) {
         if (rec.state === "queued" || rec.state === "running") {
@@ -787,9 +1279,21 @@ export class JobRunner {
         ok: true,
         actor,
         sessionId,
-        details: { cancelled, removedFinished: finishedIds.length, deleteArtifacts: true, ...artRes },
+        details: {
+          cancelled,
+          removedFinished: finishedIds.length,
+          deleteArtifacts: true,
+          deletedArtifactDirs: artRes.deletedArtifactDirs,
+          skippedArtifactDirs: artRes.skippedArtifactDirs,
+          ...(olderThanHours !== undefined ? { olderThanHours } : {}),
+        },
       });
-      return { cancelled, removedFinished: finishedIds.length, ...artRes };
+      return {
+        cancelled,
+        removedFinished: finishedIds.length,
+        deletedArtifactDirs: artRes.deletedArtifactDirs,
+        skippedArtifactDirs: artRes.skippedArtifactDirs,
+      };
     }
 
     this.audit.log({
@@ -797,7 +1301,11 @@ export class JobRunner {
       ok: true,
       actor,
       sessionId,
-      details: { cancelled, removedFinished: finishedIds.length },
+      details: {
+        cancelled,
+        removedFinished: finishedIds.length,
+        ...(olderThanHours !== undefined ? { olderThanHours } : {}),
+      },
     });
     return { cancelled, removedFinished: finishedIds.length };
   }

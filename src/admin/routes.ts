@@ -1,5 +1,5 @@
 import type http from "node:http";
-import type { AppConfig } from "../config.js";
+import { resolveJobRetentionConfig, type AppConfig } from "../config.js";
 import {
   ctEq,
   extractBearer,
@@ -120,11 +120,17 @@ export class LocalAdminService {
   }
 
   private buildJobsPayload(options?: { backendId?: string; state?: JobState; limit?: number }) {
+    const defaultRetention = {
+      ...resolveJobRetentionConfig(this.config.jobRunner.retention),
+      timerActive: false,
+      lastSweep: null,
+    };
     if (!this.jobRunner) {
       return {
         enabled: false,
         readOnly: this.config.jobRunner.jobsReadOnly,
         maxConcurrentJobs: this.config.jobRunner.maxConcurrentJobs,
+        retention: defaultRetention,
         backends: [],
         activeCount: 0,
         totalCount: 0,
@@ -136,6 +142,7 @@ export class LocalAdminService {
       enabled: this.config.jobRunner.enableJobs,
       readOnly: this.config.jobRunner.jobsReadOnly,
       maxConcurrentJobs: this.config.jobRunner.maxConcurrentJobs,
+      retention: this.jobRunner.getRetentionStatus(),
       backends: this.jobRunner.listPolicies(),
       activeCount: listed.activeCount,
       totalCount: listed.totalCount,
@@ -381,9 +388,18 @@ export class LocalAdminService {
         : jr.backends
             .map(
               (b) =>
-                `<code>${escapeHtml(b.id)}</code> <span class="muted">(${escapeHtml(b.kind)}${b.readOnly ? ", ro" : ""}${!b.enabled ? ", off" : ""})</span>`,
+                `<code>${escapeHtml(b.id)}</code> <span class="muted">(${escapeHtml(b.kind)}${b.readOnly ? ", ro" : ""}${!b.enabled ? ", off" : ""}${b.artifactTtlHours !== undefined ? `, ttl=${b.artifactTtlHours}h` : ""})</span>`,
             )
             .join(" / ");
+
+    const ret = jr.retention;
+    const retentionSummary =
+      ret.artifactTtlHours > 0 || ret.timerActive
+        ? `有効 (TTL=${ret.artifactTtlHours}h / 間隔=${ret.cleanupIntervalMinutes}m / 保護=${ret.keepLatest}件 / 孤立=${ret.sweepOrphans ? `ON:${ret.orphanPrefix}*` : "OFF"})`
+        : `無効 (TTL=0h / 手動スイープは可)`;
+    const lastSweepSummary = ret.lastSweep
+      ? `${ret.lastSweep.ts} [${ret.lastSweep.trigger}${ret.lastSweep.dryRun ? ", dryRun" : ""}] 履歴=${ret.lastSweep.removedJobs} / 成果物=${ret.lastSweep.deletedArtifactDirs} / 孤立=${ret.lastSweep.deletedOrphanDirs} / 解放=${ret.lastSweep.freedBytes}B`
+      : "未実行";
 
     const auditRows =
       status.recentAudit.length === 0
@@ -459,6 +475,10 @@ export class LocalAdminService {
       ／ 履歴合計: <strong>${jr.totalCount}</strong>
       <br />
       バックエンド: ${backendBadges}
+      <br />
+      TTL自動クリーンアップ: ${escapeHtml(retentionSummary)}
+      <br />
+      最終スイープ: <code>${escapeHtml(lastSweepSummary)}</code>
     </div>
     ${
       jr.enabled
@@ -479,6 +499,14 @@ export class LocalAdminService {
       </form>`
           : ""
       }
+      <form method="post" action="/_admin/jobs/sweep" class="inline">
+        <input type="hidden" name="dryRun" value="true" />
+        <button type="submit" class="btn secondary">TTL スイープ確認 (Dry-Run)</button>
+      </form>
+      <form method="post" action="/_admin/jobs/sweep" class="inline">
+        <input type="hidden" name="dryRun" value="false" />
+        <button type="submit" class="btn">TTL スイープ実行</button>
+      </form>
     </div>`
         : ""
     }
@@ -704,6 +732,104 @@ export class LocalAdminService {
         error: "invalid_action",
         message: "Use 'cancel', 'cancel_all', or 'clear_finished'",
       });
+      return true;
+    }
+
+    if (
+      (url.pathname === "/_admin/api/jobs/sweep" || url.pathname === "/_admin/jobs/sweep") &&
+      method === "POST"
+    ) {
+      let raw: Buffer;
+      try {
+        raw = await readRequestBody(req, 64 * 1024);
+      } catch (err) {
+        if (err instanceof BodyReadError) sendJson(res, err.statusCode, { error: err.message });
+        else sendJson(res, 400, { error: "invalid_request" });
+        return true;
+      }
+      const isApi = url.pathname.startsWith("/_admin/api/");
+      let dryRun = false;
+      let ttlHours: number | undefined;
+      let sweepOrphans: boolean | undefined;
+      let backendId: string | undefined;
+      let keepLatest: number | undefined;
+
+      const parseOptBool = (v: unknown): boolean | undefined => {
+        if (typeof v === "boolean") return v;
+        if (typeof v === "string") {
+          const s = v.trim().toLowerCase();
+          if (s === "true" || s === "1" || s === "yes") return true;
+          if (s === "false" || s === "0" || s === "no") return false;
+        }
+        return undefined;
+      };
+      const parseOptNum = (v: unknown): number | undefined => {
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "string" && v.trim() !== "") {
+          const n = Number.parseFloat(v.trim());
+          if (Number.isFinite(n)) return n;
+        }
+        return undefined;
+      };
+
+      if (isApi) {
+        try {
+          const body = JSON.parse(raw.toString("utf8") || "{}") as Record<string, unknown>;
+          dryRun = parseOptBool(body.dryRun) ?? false;
+          ttlHours = parseOptNum(body.ttlHours);
+          sweepOrphans = parseOptBool(body.sweepOrphans);
+          backendId = typeof body.backendId === "string" && body.backendId.trim() ? body.backendId.trim() : undefined;
+          keepLatest = parseOptNum(body.keepLatest);
+        } catch {
+          sendJson(res, 400, { error: "invalid_json" });
+          return true;
+        }
+      } else {
+        const form = new URLSearchParams(raw.toString("utf8"));
+        dryRun = parseOptBool(form.get("dryRun")) ?? false;
+        ttlHours = parseOptNum(form.get("ttlHours"));
+        sweepOrphans = parseOptBool(form.get("sweepOrphans"));
+        const b = form.get("backendId")?.trim();
+        backendId = b || undefined;
+        keepLatest = parseOptNum(form.get("keepLatest"));
+      }
+
+      if (!this.jobRunner) {
+        if (isApi) {
+          sendJson(res, 400, { error: "job_runner_disabled" });
+        } else {
+          sendHtml(res, 200, this.renderDashboardPage("JobRunner は無効です。"));
+        }
+        return true;
+      }
+
+      try {
+        const sweepRes = this.jobRunner.sweepExpiredArtifacts({
+          dryRun,
+          ttlHours,
+          sweepOrphans,
+          backendId,
+          keepLatest,
+          trigger: "admin",
+          actor: "local-admin",
+          sessionId: "admin",
+          bypassSafetyChecks: true,
+        });
+        if (isApi) {
+          sendJson(res, 200, { ok: true, ...sweepRes });
+        } else {
+          const prefix = dryRun ? "TTL スイープ確認 (Dry-Run)" : "TTL スイープ実行";
+          const msg = `${prefix}: 履歴 ${sweepRes.removedJobs} 件 / 成果物ディレクトリ ${sweepRes.deletedArtifactDirs} 件 / 孤立ディレクトリ ${sweepRes.deletedOrphanDirs} 件 / 解放 ${sweepRes.freedBytes} バイト`;
+          sendHtml(res, 200, this.renderDashboardPage(msg));
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isApi) {
+          sendJson(res, 400, { ok: false, error: msg });
+        } else {
+          sendHtml(res, 400, this.renderDashboardPage(`TTL スイープ失敗: ${msg}`));
+        }
+      }
       return true;
     }
 

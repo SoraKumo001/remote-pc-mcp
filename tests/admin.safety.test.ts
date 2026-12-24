@@ -556,4 +556,185 @@ describe("Local Admin, Window Guard, and Allowlisted Launchers", () => {
     expect(clearHtml).toContain("完了済みジョブ履歴 5 件を整理しました。");
     expect(runner.listJobs().totalCount).toBe(0);
   });
+
+  it("exposes TTL retention status and supports /_admin/api/jobs/sweep and /_admin/jobs/sweep", async () => {
+    const confDir = fs.mkdtempSync(path.join(os.tmpdir(), "rpc_admin_sweep_"));
+    const outDir = path.join(confDir, "jobs_out");
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const oldIso = new Date(nowMs - 72 * 3_600_000).toISOString();
+    const oldTime = new Date(nowMs - 72 * 3_600_000);
+
+    const expiredJobDir = path.join(outDir, "job_admin_expired");
+    fs.mkdirSync(expiredJobDir, { recursive: true });
+    fs.writeFileSync(path.join(expiredJobDir, "out.json"), "{\"expired\":true}", "utf8");
+
+    const orphanDir = path.join(outDir, "job_admin_orphan");
+    fs.mkdirSync(orphanDir, { recursive: true });
+    const orphanFile = path.join(orphanDir, "orphan.json");
+    fs.writeFileSync(orphanFile, "{\"orphan\":true}", "utf8");
+    fs.utimesSync(orphanFile, oldTime, oldTime);
+    fs.utimesSync(orphanDir, oldTime, oldTime);
+
+    fs.writeFileSync(
+      path.join(confDir, "jobs_history.json"),
+      JSON.stringify([
+        {
+          jobId: "job_admin_expired",
+          backendId: "local_http",
+          kind: "http",
+          state: "succeeded",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          outputDir: expiredJobDir,
+          artifacts: [],
+        },
+      ]),
+      "utf8",
+    );
+
+    const backend: JobBackendConfig = {
+      id: "local_http",
+      kind: "http",
+      enabled: true,
+      baseUrl: "http://127.0.0.1:19999",
+      fixedArgsPrefix: [],
+      allowedHosts: new Set(["127.0.0.1", "localhost"]),
+      allowedSchemes: new Set(["http"]),
+      workflowDirs: [],
+      outputRoots: [outDir],
+      timeoutMs: 15_000,
+      readOnly: false,
+    };
+
+    const cfg = loadConfig();
+    cfg.confDir = confDir;
+    cfg.masterBearerFile = path.join(confDir, "master_bearer");
+    cfg.ownerCodeFile = path.join(confDir, "owner_code");
+    cfg.cookieSecretFile = path.join(confDir, "cookie_secret");
+    cfg.storeFile = path.join(confDir, "store.json");
+    cfg.listenHost = "127.0.0.1";
+    cfg.listenPort = 0;
+    cfg.enableDesktopCommander = false;
+    cfg.jobRunner = {
+      enableJobs: true,
+      jobsReadOnly: false,
+      maxConcurrentJobs: 2,
+      maxArtifactBytes: 1024 * 1024,
+      allowedArtifactExts: new Set([".json", ".png"]),
+      auditPayload: false,
+      retention: {
+        artifactTtlHours: 24,
+        cleanupIntervalMinutes: 60,
+        cleanupOnStartup: false,
+        sweepOrphans: false,
+        orphanPrefix: "job_",
+        keepLatest: 0,
+      },
+      backends: new Map<string, JobBackendConfig>([["local_http", backend]]),
+    };
+
+    const app: AppInstance = await createApp(cfg, createMockDriver());
+    await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = app.server.address();
+    if (!addr || typeof addr === "string") throw new Error("bad address");
+    const base = `http://127.0.0.1:${addr.port}`;
+    const master = fs.readFileSync(cfg.masterBearerFile, "utf8").trim();
+
+    cleanups.push(async () => {
+      await app.close();
+      fs.rmSync(confDir, { recursive: true, force: true });
+    });
+
+    // 1) Status & HTML dashboard expose TTL retention configuration and sweep controls
+    const statusRes = await fetch(`${base}/_admin/api/status`, {
+      headers: { Authorization: `Bearer ${master}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      jobRunner: { retention: { artifactTtlHours: number; timerActive: boolean; lastSweep: unknown } };
+    };
+    expect(statusJson.jobRunner.retention.artifactTtlHours).toBe(24);
+    expect(statusJson.jobRunner.retention.timerActive).toBe(true);
+    expect(statusJson.jobRunner.retention.lastSweep).toBeNull();
+
+    const htmlRes = await fetch(`${base}/_admin`, {
+      headers: { Authorization: `Bearer ${master}` },
+    });
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain("TTL自動クリーンアップ");
+    expect(html).toContain("/_admin/jobs/sweep");
+
+    // 2) Dry-run via /_admin/api/jobs/sweep previews both history and orphan cleanup without deleting
+    const dryRes = await fetch(`${base}/_admin/api/jobs/sweep`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ dryRun: true, ttlHours: 24, sweepOrphans: true }),
+    });
+    expect(dryRes.status).toBe(200);
+    const dryJson = (await dryRes.json()) as {
+      ok: boolean;
+      dryRun: boolean;
+      removedJobs: number;
+      deletedArtifactDirs: number;
+      deletedOrphanDirs: number;
+      freedBytes: number;
+    };
+    expect(dryJson).toMatchObject({
+      ok: true,
+      dryRun: true,
+      removedJobs: 1,
+      deletedArtifactDirs: 1,
+      deletedOrphanDirs: 1,
+    });
+    expect(dryJson.freedBytes).toBeGreaterThan(0);
+    expect(fs.existsSync(expiredJobDir)).toBe(true);
+    expect(fs.existsSync(orphanDir)).toBe(true);
+
+    // 3) Actual execution via /_admin/api/jobs/sweep removes expired job, artifact dir, and orphan dir
+    const execRes = await fetch(`${base}/_admin/api/jobs/sweep`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ dryRun: false, ttlHours: 24, sweepOrphans: true }),
+    });
+    expect(execRes.status).toBe(200);
+    const execJson = (await execRes.json()) as {
+      ok: boolean;
+      dryRun: boolean;
+      removedJobs: number;
+      deletedArtifactDirs: number;
+      deletedOrphanDirs: number;
+    };
+    expect(execJson).toMatchObject({
+      ok: true,
+      dryRun: false,
+      removedJobs: 1,
+      deletedArtifactDirs: 1,
+      deletedOrphanDirs: 1,
+    });
+    expect(fs.existsSync(expiredJobDir)).toBe(false);
+    expect(fs.existsSync(orphanDir)).toBe(false);
+    expect(fs.existsSync(outDir)).toBe(true);
+
+    // 4) HTML form POST /_admin/jobs/sweep returns 200 with summary notice
+    const formRes = await fetch(`${base}/_admin/jobs/sweep`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${master}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "dryRun=true",
+    });
+    expect(formRes.status).toBe(200);
+    const formHtml = await formRes.text();
+    expect(formHtml).toContain("TTL スイープ確認 (Dry-Run)");
+  });
 });
