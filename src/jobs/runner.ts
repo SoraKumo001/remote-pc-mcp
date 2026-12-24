@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AppConfig, JobBackendConfig } from "../config.js";
 import type { AuditLogger } from "../safety/audit.js";
@@ -47,6 +48,50 @@ function inspectWorkflowFormat(
   } catch {
     return "invalid";
   }
+}
+
+function normalizePathForCompare(p: string): string {
+  const resolved = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+  return resolved.toLowerCase().replace(/[\\/]+$/, "");
+}
+
+function isStrictSubpathOfRoots(
+  candidatePath: string,
+  roots: string[],
+  forbiddenPaths: string[] = [],
+): boolean {
+  if (roots.length === 0) return false;
+  const resolvedLexical = path.resolve(candidatePath);
+  const resolvedReal = fs.existsSync(resolvedLexical)
+    ? fs.realpathSync(resolvedLexical)
+    : resolvedLexical;
+
+  const fsRoot = path.parse(resolvedReal).root.toLowerCase().replace(/[\\/]+$/, "");
+  const normReal = resolvedReal.toLowerCase().replace(/[\\/]+$/, "");
+  const normLexical = resolvedLexical.toLowerCase().replace(/[\\/]+$/, "");
+
+  if (!normReal || normReal === fsRoot) return false;
+  for (const forbidden of forbiddenPaths) {
+    if (!forbidden) continue;
+    const normForbidden = normalizePathForCompare(forbidden);
+    if (normReal === normForbidden || normLexical === normForbidden) return false;
+  }
+
+  const checkStrict = (normTarget: string) =>
+    roots.some((root) => {
+      const normRoot = normalizePathForCompare(root);
+      if (!normRoot) return false;
+      return normTarget !== normRoot && normTarget.startsWith(`${normRoot}${path.sep}`.toLowerCase());
+    });
+
+  return checkStrict(normLexical) && checkStrict(normReal);
+}
+
+function pathsOverlap(normA: string, normB: string): boolean {
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const sep = path.sep.toLowerCase();
+  return normA.startsWith(`${normB}${sep}`) || normB.startsWith(`${normA}${sep}`);
 }
 
 function isWithinAllowedRoots(candidatePath: string, roots: string[]): boolean {
@@ -593,7 +638,58 @@ export class JobRunner {
     return record;
   }
 
-  async cleanup(jobId?: string, cancelRunning = true, actor?: string, sessionId?: string) {
+  private deleteArtifactDirsForRecords(removedRecords: JobRecord[]): {
+    deletedArtifactDirs: number;
+    skippedArtifactDirs: number;
+  } {
+    const remainingNormDirs = [...this.jobs.values()]
+      .map((r) => (r.outputDir ? normalizePathForCompare(r.outputDir) : ""))
+      .filter(Boolean);
+    const forbidden = [os.homedir(), this.config.confDir];
+
+    let deletedArtifactDirs = 0;
+    let skippedArtifactDirs = 0;
+    const seen = new Set<string>();
+
+    for (const rec of removedRecords) {
+      if (!rec.outputDir) continue;
+      const resolvedDir = path.resolve(rec.outputDir);
+      const dedupKey = resolvedDir.toLowerCase().replace(/[\\/]+$/, "");
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      if (!fs.existsSync(resolvedDir)) continue;
+
+      const backend = this.config.jobRunner.backends.get(rec.backendId);
+      if (!backend || !isStrictSubpathOfRoots(resolvedDir, backend.outputRoots, forbidden)) {
+        skippedArtifactDirs++;
+        continue;
+      }
+
+      const normTarget = normalizePathForCompare(resolvedDir);
+      if (remainingNormDirs.some((other) => pathsOverlap(normTarget, other))) {
+        skippedArtifactDirs++;
+        continue;
+      }
+
+      try {
+        fs.rmSync(fs.realpathSync(resolvedDir), { recursive: true, force: true });
+        deletedArtifactDirs++;
+      } catch {
+        skippedArtifactDirs++;
+      }
+    }
+
+    return { deletedArtifactDirs, skippedArtifactDirs };
+  }
+
+  async cleanup(
+    jobId?: string,
+    cancelRunning = true,
+    actor?: string,
+    sessionId?: string,
+    deleteArtifacts = false,
+  ) {
     this.killSwitch.assertAllowed();
     if (this.config.jobRunner.jobsReadOnly) {
       throw new Error("Job runner is in read-only mode.");
@@ -617,6 +713,21 @@ export class JobRunner {
       }
       this.jobs.delete(jobId);
       this.persistHistory();
+
+      if (deleteArtifacts) {
+        const artRes = rec
+          ? this.deleteArtifactDirsForRecords([rec])
+          : { deletedArtifactDirs: 0, skippedArtifactDirs: 0 };
+        this.audit.log({
+          tool: "job_cleanup",
+          ok: true,
+          actor,
+          sessionId,
+          details: { jobId, cancelRunning, deleteArtifacts: true, ...artRes },
+        });
+        return { removed: rec ? 1 : 0, ...artRes };
+      }
+
       this.audit.log({ tool: "job_cleanup", ok: true, actor, sessionId, details: { jobId, cancelRunning } });
       return { removed: rec ? 1 : 0 };
     }
@@ -656,9 +767,31 @@ export class JobRunner {
       }
     }
 
-    for (const id of finishedIds) this.jobs.delete(id);
-    for (const id of cancelledIds) this.jobs.delete(id);
+    const removedRecords: JobRecord[] = [];
+    for (const id of finishedIds) {
+      const r = this.jobs.get(id);
+      if (r) removedRecords.push(r);
+      this.jobs.delete(id);
+    }
+    for (const id of cancelledIds) {
+      const r = this.jobs.get(id);
+      if (r) removedRecords.push(r);
+      this.jobs.delete(id);
+    }
     this.persistHistory();
+
+    if (deleteArtifacts) {
+      const artRes = this.deleteArtifactDirsForRecords(removedRecords);
+      this.audit.log({
+        tool: "job_cleanup",
+        ok: true,
+        actor,
+        sessionId,
+        details: { cancelled, removedFinished: finishedIds.length, deleteArtifacts: true, ...artRes },
+      });
+      return { cancelled, removedFinished: finishedIds.length, ...artRes };
+    }
+
     this.audit.log({
       tool: "job_cleanup",
       ok: true,

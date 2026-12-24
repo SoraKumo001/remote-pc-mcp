@@ -133,6 +133,7 @@ describe("Local Admin, Window Guard, and Allowlisted Launchers", () => {
     cfg.storeFile = path.join(confDir, "store.json");
     cfg.listenHost = "127.0.0.1";
     cfg.listenPort = 0;
+    cfg.enableDesktopCommander = false;
 
     const app: AppInstance = await createApp(cfg, createMockDriver());
     await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", () => resolve()));
@@ -241,6 +242,7 @@ describe("Local Admin, Window Guard, and Allowlisted Launchers", () => {
     cfg.storeFile = path.join(confDir, "store.json");
     cfg.listenHost = "127.0.0.1";
     cfg.listenPort = 0;
+    cfg.enableDesktopCommander = false;
     cfg.computerUseDenyWindows = ["1password", "bitwarden"];
     cfg.computerUseGuardCapture = true;
     cfg.computerUseAllowedApps = new Map([["notepad", "notepad.exe"]]);

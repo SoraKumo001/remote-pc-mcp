@@ -1894,4 +1894,117 @@ describe("ComfyUiJobAdapter edge cases and job_wait_fetch defaults", () => {
     expect(receivedPostCancels).toEqual(["job_post_1"]);
     expect(runner.getJob(postCancelRec.jobId)).toBeUndefined();
   });
+
+  it("supports deleteArtifacts in job_cleanup with strict outputRoots, shared-dir, and outputRoot-self safety guards", async () => {
+    const dir = makeTempDir("rpc_jobs_delete_artifacts_");
+    const outRoot = path.join(dir, "outputs");
+    fs.mkdirSync(outRoot, { recursive: true });
+
+    let srvBaseUrl = "";
+    let seq = 0;
+    const { baseUrl } = await startMockHttpServer((req, res) => {
+      if (req.url === "/jobs" && req.method === "POST") {
+        const id = `art_${++seq}`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jobId: id,
+            status: "succeeded",
+            artifactUrl: `${srvBaseUrl}/artifacts/${id}.json`,
+            artifactName: `${id}.json`,
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/artifacts/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    srvBaseUrl = baseUrl;
+
+    const backend = makeBackend({
+      id: "http_art",
+      kind: "http",
+      baseUrl,
+      outputRoots: [outRoot],
+    });
+    const config = makeConfig(dir, [backend], { maxConcurrentJobs: 6 });
+    const killSwitch = new KillSwitch(dir);
+    const audit = new AuditLogger(dir, true, false);
+    const runner = new JobRunner(config, killSwitch, audit);
+
+    // 1) Default cleanup (deleteArtifacts=false) keeps artifacts on disk
+    const keepRec = await runner.submit({ backendId: "http_art" });
+    expect(fs.existsSync(keepRec.outputDir)).toBe(true);
+    const keepClean = await runner.cleanup(keepRec.jobId, true);
+    expect(keepClean).toEqual({ removed: 1 });
+    expect(fs.existsSync(keepRec.outputDir)).toBe(true);
+
+    // 2) Single cleanup with deleteArtifacts=true deletes dedicated outputDir inside outputRoots
+    const delOneRec = await runner.submit({ backendId: "http_art" });
+    expect(fs.existsSync(delOneRec.outputDir)).toBe(true);
+    const delOneRes = await runner.cleanup(delOneRec.jobId, true, "tester", "sess", true);
+    expect(delOneRes).toEqual({ removed: 1, deletedArtifactDirs: 1, skippedArtifactDirs: 0 });
+    expect(fs.existsSync(delOneRec.outputDir)).toBe(false);
+
+    // 3) Shared outputDir is protected when another tracked job still uses it, then deleted once all sharees are removed
+    const sharedDir = path.join(outRoot, "shared_run");
+    const shared1 = await runner.submit({ backendId: "http_art", outputDir: sharedDir });
+    const shared2 = await runner.submit({ backendId: "http_art", outputDir: sharedDir });
+    expect(fs.existsSync(sharedDir)).toBe(true);
+
+    const sharedSingleClean = await runner.cleanup(shared1.jobId, true, "tester", "sess", true);
+    expect(sharedSingleClean).toEqual({ removed: 1, deletedArtifactDirs: 0, skippedArtifactDirs: 1 });
+    expect(fs.existsSync(sharedDir)).toBe(true);
+
+    // 4) Job whose outputDir === outputRoot itself is NEVER deleted (fail-closed)
+    const rootRec = await runner.submit({ backendId: "http_art", outputDir: outRoot });
+    expect(fs.existsSync(path.join(outRoot, "art_5.json"))).toBe(true);
+
+    // 5) Dedicated job alongside rootRec & shared2 cleaned up via MCP job_cleanup(deleteArtifacts=true)
+    const bulkTarget = await runner.submit({ backendId: "http_art" });
+    expect(fs.existsSync(bulkTarget.outputDir)).toBe(true);
+
+    const server = new McpServer({ name: "jobs-del-test", version: "1.0.0" }, { capabilities: { tools: {} } });
+    registerJobTools(server, {
+      config,
+      jobRunner: runner,
+      killSwitch,
+      audit,
+      scopes: ["mcp:read", "mcp:write"],
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "jobs-del-client", version: "1.0.0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const listed = await client.listTools();
+      const cleanupTool = listed.tools.find((t) => t.name === "job_cleanup");
+      const props = (cleanupTool?.inputSchema as { properties?: Record<string, { default?: unknown }> })?.properties;
+      expect(props?.deleteArtifacts?.default).toBe(false);
+
+      const mcpRes = await client.callTool({
+        name: "job_cleanup",
+        arguments: { cancelRunning: true, deleteArtifacts: true },
+      });
+      expect(mcpRes.isError).toBeFalsy();
+      const mcpJson = JSON.parse((mcpRes.content as Array<{ text: string }>)[0].text);
+      // Removes shared2, rootRec, bulkTarget -> deletes sharedDir + bulkTarget.outputDir, skips outRoot itself
+      expect(mcpJson).toEqual({
+        cancelled: 0,
+        removedFinished: 3,
+        deletedArtifactDirs: 2,
+        skippedArtifactDirs: 1,
+      });
+      expect(fs.existsSync(sharedDir)).toBe(false);
+      expect(fs.existsSync(bulkTarget.outputDir)).toBe(false);
+      expect(fs.existsSync(outRoot)).toBe(true);
+      expect(fs.existsSync(path.join(outRoot, "art_5.json"))).toBe(true);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

@@ -222,7 +222,7 @@ Gemini Task から機能を呼び出すときはチャット欄に`@Remote PC Mc
 | `job_workflows` | `mcp:read` | 許可済み `workflowDirs` 配下のワークフロー JSON 一覧と形式判定（`comfy_api` / `comfy_ui` / `json` / `invalid`）を取得（`apiOnly=true` で実行可能 API 形式のみ抽出） |
 | `job_submit` | `mcp:write` | 許可バックエンド（`comfyui` / `cli` / `http`）へジョブを投入し `jobId` を返却（`workflowPath` / `prompt` / `seed` / `inputImage` / `inputImages` / `paramsJson` / `args` / `outputDir`） |
 | `job_wait_fetch` | `mcp:write` | 投入済みジョブの完了をポーリング待機（既定 `timeoutMs=45000` ms）し、許可拡張子・サイズ上限内の成果物を保存・返却。未完了時は `running` を返すため再呼び出しで分割ポーリング可能 |
-| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel` 含む）および完了済みジョブレコードの整理 |
+| `job_cleanup` | `mcp:write` | 実行中ジョブのキャンセル（CLI 子プロセスツリー終了・ComfyUI キュー削除 / `/interrupt` 中断・HTTP `DELETE /jobs/:id` / `POST /jobs/:id/cancel` 含む）および完了済みジョブレコードの整理。`deleteArtifacts=true` 指定時は、削除対象ジョブの `outputDir`（`outputRoots` 配下の厳密なサブディレクトリかつ他ジョブ非共有のものに限定）もディスクから再帰削除 |
 
 ## 提供ツール（ポリシー・機能照会）
 

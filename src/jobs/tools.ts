@@ -202,17 +202,29 @@ export function registerJobTools(server: McpServer, deps: JobToolsDeps): void {
 
   server.tool(
     "job_cleanup",
-    "Cancel running jobs and/or remove finished job records.",
+    "Cancel running jobs and/or remove finished job records, optionally deleting removed jobs' artifact directories inside allowed outputRoots.",
     {
       jobId: z.string().optional().describe("Optional specific job ID to clean up."),
       cancelRunning: z.boolean().default(true).describe("Abort active jobs before removal."),
+      deleteArtifacts: z
+        .boolean()
+        .default(false)
+        .describe(
+          "When true, recursively delete each removed job's outputDir if it is strictly inside the backend's allowed outputRoots and not shared with remaining tracked jobs (never deletes an outputRoot itself).",
+        ),
     },
-    async ({ jobId, cancelRunning }) => {
+    async ({ jobId, cancelRunning, deleteArtifacts }) => {
       if (!scopeSet.has("mcp:write")) {
         return errText("Insufficient scope: job_cleanup requires mcp:write");
       }
       try {
-        const res = await deps.jobRunner.cleanup(jobId, cancelRunning, deps.actor, deps.sessionId);
+        const res = await deps.jobRunner.cleanup(
+          jobId,
+          cancelRunning,
+          deps.actor,
+          deps.sessionId,
+          deleteArtifacts,
+        );
         return okText(res);
       } catch (err) {
         return errText(err instanceof Error ? err.message : String(err));
