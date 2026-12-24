@@ -1072,9 +1072,17 @@ internal static class Program
 
     private static T AwaitWinRt<T>(Windows.Foundation.IAsyncOperation<T> op, int timeoutMs = 25000)
     {
-        using (var done = new ManualResetEventSlim(false))
+        var done = new ManualResetEventSlim(false);
+        int disposed = 0;
+        try
         {
-            op.Completed = (info, status) => done.Set();
+            op.Completed = (info, status) =>
+            {
+                if (System.Threading.Volatile.Read(ref disposed) == 0)
+                {
+                    try { done.Set(); } catch (ObjectDisposedException) { }
+                }
+            };
             if (op.Status == Windows.Foundation.AsyncStatus.Started)
             {
                 if (!done.Wait(timeoutMs))
@@ -1088,6 +1096,11 @@ internal static class Program
                 throw op.ErrorCode ?? new InvalidOperationException("WinRT async operation failed");
             }
             return op.GetResults();
+        }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref disposed, 1);
+            done.Dispose();
         }
     }
 

@@ -47,8 +47,29 @@ export function hashStoreKey(raw: string): string {
   return raw.startsWith(HASH_PREFIX) ? raw : `${HASH_PREFIX}${sha256Hex(raw)}`;
 }
 
+/** Always hashes the supplied raw secret/token; never passes through pre-hashed `sha256:` strings. */
+export function hashRawSecret(raw: string): string {
+  return `${HASH_PREFIX}${sha256Hex(raw)}`;
+}
+
 export function isHashedValue(value: string): boolean {
   return value.startsWith(HASH_PREFIX);
+}
+
+export function lookupOwn<T>(map: Record<string, T> | undefined, key: string): T | undefined {
+  if (!map || !key) return undefined;
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function toNullProtoMap<T>(src: unknown): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (src && typeof src === "object" && !Array.isArray(src)) {
+    for (const [k, v] of Object.entries(src as Record<string, T>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 export class OAuthStore {
@@ -61,15 +82,20 @@ export class OAuthStore {
       const raw = fs.readFileSync(this.storeFile, "utf8");
       const parsed = JSON.parse(raw) as Partial<OAuthStoreData>;
       return {
-        clients: parsed.clients && typeof parsed.clients === "object" ? parsed.clients : {},
-        codes: parsed.codes && typeof parsed.codes === "object" ? parsed.codes : {},
-        access: parsed.access && typeof parsed.access === "object" ? parsed.access : {},
-        refresh: parsed.refresh && typeof parsed.refresh === "object" ? parsed.refresh : {},
+        clients: toNullProtoMap<OAuthClientRecord>(parsed.clients),
+        codes: toNullProtoMap<OAuthCodeRecord>(parsed.codes),
+        access: toNullProtoMap<OAuthAccessRecord>(parsed.access),
+        refresh: toNullProtoMap<OAuthRefreshRecord>(parsed.refresh),
       };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || err instanceof SyntaxError) {
-        return { clients: {}, codes: {}, access: {}, refresh: {} };
+        return {
+          clients: Object.create(null) as Record<string, OAuthClientRecord>,
+          codes: Object.create(null) as Record<string, OAuthCodeRecord>,
+          access: Object.create(null) as Record<string, OAuthAccessRecord>,
+          refresh: Object.create(null) as Record<string, OAuthRefreshRecord>,
+        };
       }
       throw err;
     }

@@ -120,6 +120,7 @@ export class WindowsComputerDriver implements ComputerDriver {
       });
 
       const onFail = (err: Error) => {
+        if (this.child !== child) return;
         if (this.readyReject) {
           const rej = this.readyReject;
           this.readyResolve = null;
@@ -137,6 +138,9 @@ export class WindowsComputerDriver implements ComputerDriver {
         this.startPromise = null;
       };
 
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when helper exits mid-write.
+      });
       child.on("error", (err) => onFail(err));
       child.on("exit", (code) => {
         const detail = stderrChunks.join("").trim();
@@ -339,6 +343,9 @@ export class WindowsComputerDriver implements ComputerDriver {
       stdio: "ignore",
       windowsHide: false,
     });
+    child.on("error", (err) => {
+      console.error(`[windows-driver] launchApp failed (${command}): ${err.message}`);
+    });
     child.unref();
     return { pid: child.pid };
   }
@@ -349,6 +356,9 @@ export class WindowsComputerDriver implements ComputerDriver {
       shell: false,
       stdio: "ignore",
       windowsHide: true,
+    });
+    child.on("error", (err) => {
+      console.error(`[windows-driver] openUrl failed: ${err.message}`);
     });
     child.unref();
   }

@@ -81,7 +81,15 @@ export class HttpJobAdapter implements JobAdapter {
       throw new Error(`Disallowed URL scheme '${scheme}' for backend '${backend.id}'.`);
     }
     const host = parsed.hostname.toLowerCase();
-    if (!backend.allowedHosts.has(host) || host === "169.254.169.254") {
+    const cleanHost = host.replace(/^\[|\]$/g, "");
+    const isLinkLocal =
+      cleanHost.startsWith("169.254.") ||
+      cleanHost.startsWith("fe80:") ||
+      cleanHost.startsWith("fe90:") ||
+      cleanHost.startsWith("fea0:") ||
+      cleanHost.startsWith("feb0:") ||
+      cleanHost.startsWith("::ffff:169.254.");
+    if (!backend.allowedHosts.has(host) || isLinkLocal) {
       throw new Error(`Disallowed URL host '${host}' for backend '${backend.id}'.`);
     }
     return parsed;

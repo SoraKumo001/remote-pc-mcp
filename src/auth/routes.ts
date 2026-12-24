@@ -19,7 +19,7 @@ import {
 } from "./crypto.js";
 import { SlidingWindowLimiter } from "./rateLimit.js";
 import { readSecretFile } from "./secrets.js";
-import { hashStoreKey, isHashedValue, OAuthStore } from "./store.js";
+import { hashRawSecret, hashStoreKey, isHashedValue, lookupOwn, OAuthStore } from "./store.js";
 
 export interface AuthServiceOptions {
   config: AppConfig;
@@ -181,7 +181,7 @@ export class OAuthService {
     }
 
     const data = this.store.load();
-    const rec = data.access[hashStoreKey(token)] ?? data.access[token];
+    const rec = lookupOwn(data.access, hashRawSecret(token));
     if (!rec) return { ok: false, reason: "invalid" };
     if (rec.exp && rec.exp <= Date.now() / 1000) {
       return { ok: false, reason: "invalid" };
@@ -474,7 +474,7 @@ export class OAuthService {
     }
 
     const data = this.store.load();
-    const cli = data.clients[clientId];
+    const cli = lookupOwn(data.clients, clientId);
     if (!cli) {
       sendJson(res, 400, {
         error: "invalid_client",
@@ -618,7 +618,7 @@ export class OAuthService {
     }
 
     const data = this.store.load();
-    const cli = data.clients[clientId];
+    const cli = lookupOwn(data.clients, clientId);
     if (!cli || !cli.redirect_uris.includes(redirectUri) || !validRedirectUri(redirectUri)) {
       sendJson(res, 400, { error: "invalid_request" });
       return;
@@ -704,11 +704,11 @@ export class OAuthService {
       }
     }
 
-    const cli = cid ? data.clients[cid] : undefined;
+    const cli = cid ? lookupOwn(data.clients, cid) : undefined;
     if (!cli) return { clientId: cid, authed: false };
     if (cli.secret) {
       const matches = isHashedValue(cli.secret)
-        ? ctEq(hashStoreKey(csec), cli.secret)
+        ? ctEq(hashRawSecret(csec), cli.secret)
         : ctEq(csec, cli.secret);
       if (!csec || !matches) {
         return { clientId: cid, authed: false };
@@ -801,8 +801,8 @@ export class OAuthService {
     const data = this.store.load();
     this.store.purgeExpired(data);
     const { clientId, authed } = this.authenticateClient(req, form, data);
-    const codeKey = data.codes[hashStoreKey(code)] ? hashStoreKey(code) : code;
-    const rec = data.codes[codeKey];
+    const codeKey = hashRawSecret(code);
+    const rec = lookupOwn(data.codes, codeKey);
     if (!rec || rec.used) {
       sendJson(res, 400, { error: "invalid_grant" });
       return;
@@ -867,8 +867,8 @@ export class OAuthService {
     const data = this.store.load();
     this.store.purgeExpired(data);
     const { clientId, authed } = this.authenticateClient(req, form, data);
-    const rtKey = data.refresh[hashStoreKey(rtSubmitted)] ? hashStoreKey(rtSubmitted) : rtSubmitted;
-    const rec = data.refresh[rtKey];
+    const rtKey = hashRawSecret(rtSubmitted);
+    const rec = lookupOwn(data.refresh, rtKey);
     if (!rec || rec.client_id !== clientId || !authed) {
       sendJson(res, 400, { error: "invalid_grant" });
       return;

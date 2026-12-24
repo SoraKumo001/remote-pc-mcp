@@ -201,6 +201,9 @@ function runProcessCapture(opts: {
       });
     });
 
+    child.stdin.on("error", () => {
+      // Ignore EPIPE when child exits before consuming stdin.
+    });
     if (opts.stdinText !== undefined) {
       child.stdin.end(opts.stdinText, "utf8");
     } else {

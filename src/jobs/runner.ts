@@ -149,18 +149,46 @@ function inspectDirectoryTreeStats(
   return { latestMtimeMs, totalBytes };
 }
 
+function resolveRealPathWithAncestors(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (true) {
+    if (fs.existsSync(cursor)) {
+      const realAncestor = fs.realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.join(realAncestor, ...missingSegments.reverse())
+        : realAncestor;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    missingSegments.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
 function isWithinAllowedRoots(candidatePath: string, roots: string[]): boolean {
   if (roots.length === 0) return false;
-  const resolvedCandidate = fs.existsSync(candidatePath)
-    ? fs.realpathSync(candidatePath)
-    : path.resolve(candidatePath);
+  const resolvedCandidate = resolveRealPathWithAncestors(candidatePath);
   const normCandidate = resolvedCandidate.toLowerCase();
 
   return roots.some((root) => {
-    const resolvedRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+    const resolvedRoot = resolveRealPathWithAncestors(root);
     const normRoot = resolvedRoot.toLowerCase().replace(/[\\/]+$/, "");
     return normCandidate === normRoot || normCandidate.startsWith(`${normRoot}${path.sep}`.toLowerCase());
   });
+}
+
+export function isBlockedMetadataHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (clean === "169.254.169.254" || clean.startsWith("169.254.")) return true;
+  if (clean.startsWith("fe80:") || clean.startsWith("fe90:") || clean.startsWith("fea0:") || clean.startsWith("feb0:")) {
+    return true;
+  }
+  if (clean.startsWith("::ffff:169.254.")) return true;
+  return false;
 }
 
 function validateUrlPolicy(backend: JobBackendConfig): URL {
@@ -176,7 +204,7 @@ function validateUrlPolicy(backend: JobBackendConfig): URL {
   if (!backend.allowedHosts.has(host)) {
     throw new Error(`Disallowed URL host '${host}' for backend '${backend.id}'.`);
   }
-  if (host === "169.254.169.254") {
+  if (isBlockedMetadataHost(host)) {
     throw new Error("Link-local metadata endpoint is blocked.");
   }
   return parsed;

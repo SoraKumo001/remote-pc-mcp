@@ -120,12 +120,41 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
     }
   };
 
-  const assertWindowGuard = async (targetHwnd?: string) => {
+  const canonicalHwnd = (raw: string): string => {
+    const trimmed = raw.trim().replace(/^0x/i, "");
+    if (/^[0-9a-f]+$/i.test(trimmed)) {
+      try {
+        return `0x${BigInt(`0x${trimmed}`).toString(16)}`;
+      } catch {
+        // fall through
+      }
+    }
+    return raw.trim().toLowerCase();
+  };
+
+  const assertWindowGuard = async (targetHwnd?: string, titleContains?: string) => {
     if (!hasWindowGuardRules(config)) return;
     const windows = await driver.listWindows();
-    const target = targetHwnd
-      ? windows.find((w) => w.hwnd.toLowerCase() === targetHwnd.toLowerCase())
-      : windows.find((w) => w.active);
+    let target;
+    if (targetHwnd) {
+      const wanted = canonicalHwnd(targetHwnd);
+      target = windows.find((w) => canonicalHwnd(w.hwnd) === wanted);
+      if (!target) {
+        const check = checkWindowAllowed(config, undefined);
+        if (!check.allowed) throw new Error(check.reason);
+        throw new Error(`Window '${targetHwnd}' not found for WindowGuard verification`);
+      }
+    } else if (titleContains) {
+      const needle = titleContains.trim().toLowerCase();
+      target = windows.find((w) => w.title.toLowerCase().includes(needle));
+      if (!target) {
+        const check = checkWindowAllowed(config, undefined);
+        if (!check.allowed) throw new Error(check.reason);
+        throw new Error(`No window matching title '${titleContains}' found for WindowGuard verification`);
+      }
+    } else {
+      target = windows.find((w) => w.active);
+    }
     const check = checkWindowAllowed(config, target);
     if (!check.allowed) {
       throw new Error(check.reason);
@@ -153,7 +182,8 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
       killSwitch.assertAllowed();
       if (!opts?.skipWindowGuard) {
         const hwndHint = typeof details.hwnd === "string" ? details.hwnd : undefined;
-        await assertWindowGuard(hwndHint);
+        const titleHint = typeof details.titleContains === "string" ? details.titleContains : undefined;
+        await assertWindowGuard(hwndHint, titleHint);
       }
       const out = await fn();
       audit.log({ tool, ok: true, actor, sessionId, details });
@@ -579,6 +609,9 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
     },
     async (args) =>
       runRead("ui_tree", args as Record<string, unknown>, async () => {
+        if (config.computerUseGuardCapture) {
+          await assertWindowGuard(args.hwnd);
+        }
         const tree = await driver.getUiTree(args);
         return jsonResult(tree);
       }),
@@ -700,6 +733,9 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
         if (!args.nameContains && !args.automationId && !args.controlType) {
           throw new Error("Provide at least one of nameContains, automationId, or controlType");
         }
+        if (config.computerUseGuardCapture) {
+          await assertWindowGuard(args.hwnd);
+        }
         const start = Date.now();
         const deadline = start + args.timeoutMs;
         let polls = 0;
@@ -770,6 +806,9 @@ export function registerComputerTools(server: McpServer, deps: ComputerToolsDeps
     },
     async (args) =>
       runRead("wait_for_ocr", args as Record<string, unknown>, async () => {
+        if (config.computerUseGuardCapture) {
+          await assertWindowGuard(args.hwnd);
+        }
         const start = Date.now();
         const deadline = start + args.timeoutMs;
         let polls = 0;

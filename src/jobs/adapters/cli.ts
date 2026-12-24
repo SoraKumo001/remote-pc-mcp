@@ -200,9 +200,23 @@ export class LocalCliJobAdapter implements JobAdapter {
         const pid = state.pid ?? child.pid;
         state.pid = undefined;
         state.child = undefined;
+        // Keep an error listener attached so late ENOENT/EACCES after abort cannot crash the process.
+        child.on("error", () => {});
         if (pid) {
           void killProcessTree(pid);
         } else {
+          // If spawn completes after abort, immediately terminate the child process tree.
+          child.once("spawn", () => {
+            if (child.pid) {
+              void killProcessTree(child.pid);
+            } else {
+              try {
+                child.kill();
+              } catch {
+                // ignore
+              }
+            }
+          });
           try {
             child.kill();
           } catch {

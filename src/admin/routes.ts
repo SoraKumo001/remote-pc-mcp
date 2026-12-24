@@ -113,7 +113,7 @@ export class LocalAdminService {
     }
     const cookies = parseCookies(req.headers.cookie);
     const adminCookie = cookies[ADMIN_COOKIE_NAME];
-    if (adminCookie && cookieSecret && verifyOwnerCookie(cookieSecret, adminCookie)) {
+    if (adminCookie && cookieSecret && verifyOwnerCookie(adminCookie, cookieSecret).valid) {
       return true;
     }
     return false;
@@ -196,7 +196,7 @@ export class LocalAdminService {
     let removedTokens = 0;
 
     if (type === "client") {
-      if (!data.clients[id]) return { revoked: false, removedTokens: 0 };
+      if (!Object.hasOwn(data.clients, id)) return { revoked: false, removedTokens: 0 };
       delete data.clients[id];
       for (const [k, v] of Object.entries(data.access)) {
         if (v.client_id === id) {
@@ -220,14 +220,14 @@ export class LocalAdminService {
     }
 
     if (type === "access") {
-      if (!data.access[id]) return { revoked: false, removedTokens: 0 };
+      if (!Object.hasOwn(data.access, id)) return { revoked: false, removedTokens: 0 };
       delete data.access[id];
       this.store.save(data);
       return { revoked: true, removedTokens: 1 };
     }
 
     if (type === "refresh") {
-      if (!data.refresh[id]) return { revoked: false, removedTokens: 0 };
+      if (!Object.hasOwn(data.refresh, id)) return { revoked: false, removedTokens: 0 };
       delete data.refresh[id];
       this.store.save(data);
       return { revoked: true, removedTokens: 1 };

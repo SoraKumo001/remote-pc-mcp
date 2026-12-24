@@ -41,7 +41,75 @@ function compareNodeIds(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
+const MAX_COMFY_REDIRECTS = 3;
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (clean === "169.254.169.254" || clean.startsWith("169.254.")) return true;
+  if (
+    clean.startsWith("fe80:") ||
+    clean.startsWith("fe90:") ||
+    clean.startsWith("fea0:") ||
+    clean.startsWith("feb0:")
+  ) {
+    return true;
+  }
+  if (clean.startsWith("::ffff:169.254.")) return true;
+  return false;
+}
+
+function validateComfyUrl(backend: JobBackendConfig, rawUrl: string, baseForRelative?: string): URL {
+  const parsed = baseForRelative ? new URL(rawUrl, baseForRelative) : new URL(rawUrl);
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (!backend.allowedSchemes.has(scheme)) {
+    throw new Error(`Disallowed URL scheme '${scheme}' for backend '${backend.id}'.`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!backend.allowedHosts.has(host) || isBlockedMetadataHost(host)) {
+    throw new Error(`Disallowed URL host '${host}' for backend '${backend.id}'.`);
+  }
+  return parsed;
+}
+
+async function safeComfyFetch(
+  backend: JobBackendConfig,
+  rawUrl: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  let current = validateComfyUrl(backend, rawUrl);
+  let method = (init.method ?? "GET").toUpperCase();
+  let body = init.body;
+
+  for (let hop = 0; hop <= MAX_COMFY_REDIRECTS; hop++) {
+    const res = await fetch(current.toString(), {
+      ...init,
+      method,
+      body,
+      redirect: "manual",
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!location) {
+        throw new Error(`ComfyUI redirect missing Location header (HTTP ${res.status})`);
+      }
+      if (hop >= MAX_COMFY_REDIRECTS) {
+        throw new Error(`ComfyUI exceeded maximum redirect count (${MAX_COMFY_REDIRECTS})`);
+      }
+      current = validateComfyUrl(backend, location, current.toString());
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+        method = "GET";
+        body = undefined;
+      }
+      continue;
+    }
+    return res;
+  }
+  throw new Error(`ComfyUI exceeded maximum redirect count (${MAX_COMFY_REDIRECTS})`);
+}
+
 async function uploadComfyInputImage(
+  backend: JobBackendConfig,
   base: string,
   filePath: string,
   signal: AbortSignal,
@@ -55,7 +123,7 @@ async function uploadComfyInputImage(
   form.append("subfolder", "remote_pc_mcp");
   form.append("overwrite", "true");
 
-  const res = await fetch(`${base}/upload/image`, {
+  const res = await safeComfyFetch(backend, `${base}/upload/image`, {
     method: "POST",
     body: form,
     signal,
@@ -281,8 +349,8 @@ export class ComfyUiJobAdapter implements JobAdapter {
     const base = backend.baseUrl.replace(/\/+$/, "");
     try {
       const [statsRes, queueRes] = await Promise.all([
-        fetch(`${base}/system_stats`, { signal }),
-        fetch(`${base}/queue`, { signal }),
+        safeComfyFetch(backend, `${base}/system_stats`, { signal }),
+        safeComfyFetch(backend, `${base}/queue`, { signal }),
       ]);
       if (!statsRes.ok) {
         return { reachable: false, error: `HTTP ${statsRes.status}` };
@@ -314,7 +382,11 @@ export class ComfyUiJobAdapter implements JobAdapter {
 
     let extraParams: Record<string, unknown> = {};
     if (input.paramsJson) {
-      extraParams = JSON.parse(input.paramsJson) as Record<string, unknown>;
+      const parsedParams: unknown = JSON.parse(input.paramsJson);
+      if (!parsedParams || typeof parsedParams !== "object" || Array.isArray(parsedParams)) {
+        throw new Error("paramsJson must be a JSON object mapping nodeId -> input overrides.");
+      }
+      extraParams = parsedParams as Record<string, unknown>;
     }
 
     if (typeof input.prompt === "string") {
@@ -339,6 +411,14 @@ export class ComfyUiJobAdapter implements JobAdapter {
     const explicitNodeIds = new Set<string>();
     if (input.inputImages) {
       for (const [nodeId, localPath] of Object.entries(input.inputImages)) {
+        if (
+          nodeId === "__proto__" ||
+          nodeId === "constructor" ||
+          nodeId === "prototype" ||
+          !Object.hasOwn(workflow, nodeId)
+        ) {
+          throw new Error(`inputImages target node '${nodeId}' does not exist in workflow.`);
+        }
         const target = workflow[nodeId];
         if (!target || typeof target !== "object") {
           throw new Error(`inputImages target node '${nodeId}' does not exist in workflow.`);
@@ -374,7 +454,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
       for (const { nodeId, localPath } of imageAssignments) {
         let remoteRef = uploadCache.get(localPath);
         if (!remoteRef) {
-          remoteRef = await uploadComfyInputImage(base, localPath, signal);
+          remoteRef = await uploadComfyInputImage(backend, base, localPath, signal);
           uploadCache.set(localPath, remoteRef);
         }
         const target = workflow[nodeId];
@@ -385,13 +465,27 @@ export class ComfyUiJobAdapter implements JobAdapter {
     }
 
     for (const [nodeId, patch] of Object.entries(extraParams)) {
+      if (
+        nodeId === "__proto__" ||
+        nodeId === "constructor" ||
+        nodeId === "prototype" ||
+        !Object.hasOwn(workflow, nodeId)
+      ) {
+        continue;
+      }
       const target = workflow[nodeId];
-      if (target && typeof target === "object" && patch && typeof patch === "object") {
+      if (
+        target &&
+        typeof target === "object" &&
+        patch &&
+        typeof patch === "object" &&
+        !Array.isArray(patch)
+      ) {
         target.inputs = { ...(target.inputs ?? {}), ...(patch as Record<string, unknown>) };
       }
     }
 
-    const res = await fetch(`${base}/prompt`, {
+    const res = await safeComfyFetch(backend, `${base}/prompt`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt: workflow }),
@@ -417,7 +511,11 @@ export class ComfyUiJobAdapter implements JobAdapter {
       return { done: true, failed: true, error: "Missing ComfyUI baseUrl or externalId", artifacts: [] };
     }
     const base = backend.baseUrl.replace(/\/+$/, "");
-    const histRes = await fetch(`${base}/history/${encodeURIComponent(record.externalId)}`, { signal });
+    const histRes = await safeComfyFetch(
+      backend,
+      `${base}/history/${encodeURIComponent(record.externalId)}`,
+      { signal },
+    );
     if (!histRes.ok) {
       return { done: false, progress: 10, artifacts: [] };
     }
@@ -457,7 +555,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
           subfolder: img.subfolder ?? "",
           type: img.type ?? "output",
         });
-        const viewRes = await fetch(`${base}/view?${qs.toString()}`, { signal });
+        const viewRes = await safeComfyFetch(backend, `${base}/view?${qs.toString()}`, { signal });
         if (!viewRes.ok) continue;
         const buf = Buffer.from(await viewRes.arrayBuffer());
         if (buf.byteLength > maxArtifactBytes) continue;
@@ -489,7 +587,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
       let queueKnown = false;
 
       try {
-        const qRes = await fetch(`${base}/queue`, { signal: ac.signal });
+        const qRes = await safeComfyFetch(backend, `${base}/queue`, { signal: ac.signal });
         if (qRes.ok) {
           const qData = (await qRes.json()) as { queue_running?: unknown[]; queue_pending?: unknown[] };
           const hasPromptId = (items: unknown): boolean =>
@@ -504,7 +602,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
       }
 
       if (inPending || !queueKnown) {
-        await fetch(`${base}/queue`, {
+        await safeComfyFetch(backend, `${base}/queue`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ delete: [promptId] }),
@@ -513,7 +611,7 @@ export class ComfyUiJobAdapter implements JobAdapter {
       }
 
       if (inRunning) {
-        await fetch(`${base}/interrupt`, {
+        await safeComfyFetch(backend, `${base}/interrupt`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ prompt_id: promptId }),

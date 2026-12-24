@@ -236,6 +236,24 @@ if ($Existing) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
 }
 
+# Stop lingering node.exe / win-helper.exe processes from this repo so the new task
+# does not hit EADDRINUSE and /healthz does not verify a stale process.
+$repoPrefix = [System.IO.Path]::GetFullPath($RepoDir).TrimEnd('\') + '\'
+$distEntryFull = [System.IO.Path]::GetFullPath($DistEntry)
+$helperFull = [System.IO.Path]::GetFullPath((Join-Path $RepoDir "dist\computer\drivers\windows\win-helper.exe"))
+$lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessId -ne $PID -and (
+        ($_.Name -ieq "node.exe" -and $_.CommandLine -and ($_.CommandLine -like "*$distEntryFull*" -or $_.CommandLine -like "*$repoPrefix*dist\index.js*")) -or
+        ($_.Name -ieq "win-helper.exe" -and $_.ExecutablePath -and $_.ExecutablePath -ieq $helperFull)
+    )
+}
+foreach ($proc in $lingering) {
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+}
+if ($lingering) {
+    Start-Sleep -Milliseconds 500
+}
+
 $Action = New-ScheduledTaskAction -Execute $Wscript -Argument "`"$Vbs`" `"$StartCmd`""
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited

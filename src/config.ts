@@ -456,9 +456,10 @@ export function normalizeHotkeyString(input: string): string {
     .split("+")
     .map((p) => p.trim())
     .filter(Boolean)
-    .map((p) => aliases[p] ?? p);
+    .map((p) => aliases[p] ?? p)
+    .map((p) => p.replace(/^f0+([1-9]\d*)$/, "f$1"));
   const modOrder = ["ctrl", "alt", "shift", "win"];
   const mods = modOrder.filter((m) => parts.includes(m));
-  const rest = parts.filter((p) => !modOrder.includes(p)).sort();
+  const rest = [...new Set(parts.filter((p) => !modOrder.includes(p)))].sort();
   return [...mods, ...rest].join("+");
 }
